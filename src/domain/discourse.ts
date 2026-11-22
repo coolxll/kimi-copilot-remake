@@ -29,8 +29,11 @@ export function parseDiscourseTopicUrl(value: string): DiscourseTopicRef | undef
     topicId = segments[1];
   }
   if (!topicId || !/^\d+$/.test(topicId)) return undefined;
-  const postNumber = segments[2] && /^\d+$/.test(segments[2]) ? Number(segments[2]) : undefined;
-  if (segments.length > 3 || (segments[2] && postNumber === undefined)) return undefined;
+  const postIndex = slug ? 2 : 1;
+  if (segments.length > postIndex + 1) return undefined;
+  const rawPostNumber = segments[postIndex];
+  const postNumber = rawPostNumber && /^\d+$/.test(rawPostNumber) ? Number(rawPostNumber) : undefined;
+  if (rawPostNumber !== undefined && postNumber === undefined) return undefined;
   const topicPath = `${basePath}/t/${slug ? `${encodeURIComponent(slug)}/` : ""}${topicId}`;
   return {
     origin: url.origin,

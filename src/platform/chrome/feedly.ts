@@ -16,7 +16,7 @@ export function parseFeedlyEntryId(value: string): string | undefined {
     const url = new URL(value);
     const states = [url.searchParams.get("s") ?? "", url.hash];
     for (const state of states) {
-      const match = /(?:^|[#&])entry:(.+)$/i.exec(state) ?? /^entry:(.+)$/i.exec(state);
+      const match = /(?:^|[#&])entry:([^&#]+)/i.exec(state);
       if (match?.[1]) return match[1];
     }
   } catch {

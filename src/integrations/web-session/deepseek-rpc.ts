@@ -65,12 +65,36 @@ export async function streamDeepSeekWebRpc(
   onUpdate: (update: DeepSeekStreamUpdate) => void,
   file?: WebSessionFilePayload,
 ): Promise<{ sessionId: string; messageId?: number }> {
-  const accessToken = credential.accessToken || await acquireDeepSeekAccessToken(credential, signal);
-  const accessCredential = { ...credential, accessToken };
+  let accessToken = credential.accessToken || await acquireDeepSeekAccessToken(credential, signal);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const accessCredential = { ...credential, accessToken };
+    try {
+      return await executeDeepSeekStream(prompt, accessCredential, signal, onUpdate, file);
+    } catch (error) {
+      if (error instanceof AppError && error.code === "auth-required") {
+        deepSeekAccessTokenCache.delete(credential.userToken);
+        if (attempt === 0) {
+          accessToken = await acquireDeepSeekAccessToken(credential, signal, true);
+          continue;
+        }
+      }
+      throw error;
+    }
+  }
+  throw new AppError("auth-required", "DeepSeek Web 登录态已失效，请重新登录", { retryable: true });
+}
+
+async function executeDeepSeekStream(
+  prompt: string,
+  accessCredential: DeepSeekWebCredential,
+  signal: AbortSignal,
+  onUpdate: (update: DeepSeekStreamUpdate) => void,
+  file?: WebSessionFilePayload,
+): Promise<{ sessionId: string; messageId?: number }> {
   const sessionId = await createChatSession(accessCredential, signal);
   const refFileIds = file ? [await uploadDeepSeekWebFile(file, accessCredential, signal)] : [];
   const challenge = await createPowChallenge(accessCredential, signal);
-  const powResponse = await buildDeepSeekPowResponse(challenge, COMPLETION_PATH);
+  const powResponse = await buildDeepSeekPowResponse(challenge, COMPLETION_PATH, signal);
   const request = buildDeepSeekCompletionRequest(prompt, sessionId, null, accessCredential, powResponse, refFileIds);
   const response = await fetch(request.url, { ...request.init, signal });
   if (response.status === 401 || response.status === 403) {
@@ -106,10 +130,7 @@ export async function streamDeepSeekWebRpc(
         if (typeof candidateMessageId === "number") messageId = candidateMessageId;
         const fragments = responseRecord.fragments;
         if (Array.isArray(fragments)) {
-          const text = fragments
-            .filter((fragment): fragment is Record<string, unknown> => Boolean(fragment && typeof fragment === "object" && (fragment as Record<string, unknown>).type === "RESPONSE"))
-            .map((fragment) => typeof fragment.content === "string" ? fragment.content : "")
-            .join("");
+          const text = extractDeepSeekResponseText(fragments);
           if (text) {
             latestText = text;
             receivedResponse = true;
@@ -123,8 +144,29 @@ export async function streamDeepSeekWebRpc(
     if (typeof payload.p === "string") {
       activePath = payload.p;
       if (activePath.endsWith("message_id") && typeof value === "number") messageId = value;
-      if (payload.o === "APPEND" && typeof value === "string" && activePath.endsWith("content")) {
-        latestText += value;
+      if (payload.p === "response/fragments" && Array.isArray(value)) {
+        const hasResponseFragment = value.some(
+          (fragment) => Boolean(fragment && typeof fragment === "object" && (fragment as Record<string, unknown>).type === "RESPONSE"),
+        );
+        if (hasResponseFragment) {
+          activePath = "response/fragments/-1/content";
+          const text = extractDeepSeekResponseText(value);
+          if (text) {
+            latestText = payload.o === "SET" ? text : `${latestText}${text}`;
+            receivedResponse = true;
+            onUpdate({ text: latestText, messageId });
+          }
+        }
+        continue;
+      }
+      if (typeof value === "string" && activePath.endsWith("content")) {
+        if (payload.o === "SET") {
+          latestText = value;
+        } else if (payload.o === "APPEND" || payload.o === undefined) {
+          latestText += value;
+        } else {
+          continue;
+        }
         receivedResponse = true;
         onUpdate({ text: latestText, messageId });
       }
@@ -142,6 +184,13 @@ export async function streamDeepSeekWebRpc(
   return { sessionId, messageId };
 }
 
+function extractDeepSeekResponseText(fragments: readonly unknown[]): string {
+  return fragments
+    .filter((fragment): fragment is Record<string, unknown> => Boolean(fragment && typeof fragment === "object" && (fragment as Record<string, unknown>).type === "RESPONSE"))
+    .map((fragment) => (typeof fragment.content === "string" ? fragment.content : ""))
+    .join("");
+}
+
 async function uploadDeepSeekWebFile(
   file: WebSessionFilePayload,
   credential: DeepSeekWebCredential,
@@ -149,7 +198,7 @@ async function uploadDeepSeekWebFile(
 ): Promise<string> {
   try {
     const challenge = await createPowChallenge(credential, signal, FILE_UPLOAD_PATH);
-    const powResponse = await buildDeepSeekPowResponse(challenge, FILE_UPLOAD_PATH);
+    const powResponse = await buildDeepSeekPowResponse(challenge, FILE_UPLOAD_PATH, signal);
     const form = new FormData();
     form.append("file", new Blob([new Uint8Array(file.data)], { type: file.type || "application/octet-stream" }), file.name);
     const headers = createHeaders(credential.accessToken || credential.userToken);
@@ -166,12 +215,13 @@ async function uploadDeepSeekWebFile(
       throw new AppError("auth-required", "DeepSeek Web 登录态已失效，请重新登录", { retryable: true });
     }
     if (!response.ok) throw new AppError("upload-failed", `DeepSeek 文件上传失败（HTTP ${response.status}）`, { retryable: true });
-    const body = await readJsonResponse(response, "DeepSeek 文件上传");
+    const body = await readJsonResponse(response, "DeepSeek 文件上传", "upload-failed");
     const fileId = unwrapBiz(body).id;
     if (typeof fileId !== "string" || !fileId) throw new AppError("upload-failed", "DeepSeek 没有返回文件 ID", { retryable: true });
     await waitForDeepSeekFile(fileId, credential, signal);
     return fileId;
   } catch (error) {
+    if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
     if (error instanceof AppError && (error.code === "auth-required" || error.code === "rate-limit" || error.code === "cancelled" || error.code === "upload-failed")) {
       throw error;
     }
@@ -193,7 +243,7 @@ async function waitForDeepSeekFile(fileId: string, credential: DeepSeekWebCreden
       throw new AppError("auth-required", "DeepSeek Web 登录态已失效，请重新登录", { retryable: true });
     }
     if (!response.ok) throw new AppError("upload-failed", `DeepSeek 文件解析状态查询失败（HTTP ${response.status}）`, { retryable: true });
-    const files = unwrapBiz(await readJsonResponse(response, "DeepSeek 文件状态")).files;
+    const files = unwrapBiz(await readJsonResponse(response, "DeepSeek 文件状态", "upload-failed")).files;
     const fileRecord = Array.isArray(files)
       ? files.find((item) => item && typeof item === "object" && String((item as Record<string, unknown>).id || "") === fileId)
         || files[0]
@@ -217,6 +267,7 @@ async function acquireDeepSeekAccessToken(credential: DeepSeekWebCredential, sig
     signal,
   });
   if (response.status === 401 || response.status === 403) {
+    deepSeekAccessTokenCache.delete(credential.userToken);
     throw new AppError("auth-required", "DeepSeek Web 登录态已失效，请重新登录", { retryable: true });
   }
   // Older deployments accepted userToken directly. Keep that path available
@@ -224,8 +275,16 @@ async function acquireDeepSeekAccessToken(credential: DeepSeekWebCredential, sig
   // exchange protocol.
   if (response.status === 404 || response.status === 405) return credential.userToken;
   if (!response.ok) throw new AppError("api-unavailable", `DeepSeek 登录态刷新失败（HTTP ${response.status}）`, { retryable: true });
-  const body = await response.json() as Record<string, unknown>;
-  const biz = unwrapBiz(body);
+  const body = await readJsonResponse(response, "DeepSeek 登录态刷新");
+  let biz: Record<string, unknown>;
+  try {
+    biz = unwrapBiz(body);
+  } catch (error) {
+    if (error instanceof AppError && error.code === "auth-required") {
+      deepSeekAccessTokenCache.delete(credential.userToken);
+    }
+    throw error;
+  }
   const accessToken = biz.token;
   if (typeof accessToken !== "string" || !accessToken) {
     throw new AppError("api-contract", "DeepSeek 没有返回可用的短时 access token", { retryable: true });
@@ -246,7 +305,7 @@ async function createChatSession(credential: DeepSeekWebCredential, signal: Abor
     throw new AppError("auth-required", "DeepSeek Web 登录态已失效，请重新登录", { retryable: true });
   }
   if (!response.ok) throw new AppError("api-unavailable", `DeepSeek 会话创建失败（HTTP ${response.status}）`, { retryable: true });
-  const body = await response.json() as Record<string, unknown>;
+  const body = await readJsonResponse(response, "DeepSeek 会话创建");
   const biz = unwrapBiz(body);
   const chatSession = biz.chat_session;
   const id = chatSession && typeof chatSession === "object" ? (chatSession as Record<string, unknown>).id : undefined;
@@ -270,11 +329,19 @@ async function createPowChallenge(
     throw new AppError("auth-required", "DeepSeek Web 登录态已失效，请重新登录", { retryable: true });
   }
   if (!response.ok) throw new AppError("api-unavailable", `DeepSeek PoW challenge 请求失败（HTTP ${response.status}）`, { retryable: true });
-  const body = await response.json() as Record<string, unknown>;
+  const body = await readJsonResponse(response, "DeepSeek PoW challenge");
   const challenge = unwrapBiz(body).challenge;
   if (!challenge || typeof challenge !== "object") throw new AppError("api-contract", "DeepSeek 没有返回 PoW challenge", { retryable: true });
   const value = challenge as Record<string, unknown>;
-  if (typeof value.algorithm !== "string" || typeof value.challenge !== "string" || typeof value.difficulty !== "number" || typeof value.salt !== "string" || typeof value.signature !== "string") {
+  if (
+    typeof value.algorithm !== "string"
+    || typeof value.challenge !== "string"
+    || typeof value.difficulty !== "number"
+    || !Number.isFinite(value.difficulty)
+    || value.difficulty < 0
+    || typeof value.salt !== "string"
+    || typeof value.signature !== "string"
+  ) {
     throw new AppError("api-contract", "DeepSeek PoW challenge 字段不完整", { retryable: true });
   }
   if (value.algorithm === "DeepSeekHashV1" && (!/^[0-9a-f]{64}$/i.test(value.challenge) || typeof value.expire_at !== "number" || !Number.isFinite(value.expire_at))) {
@@ -285,13 +352,17 @@ async function createPowChallenge(
 
 const deepSeekAccessTokenCache = new Map<string, { value: string; expiresAt: number }>();
 
-async function readJsonResponse(response: Response, label: string): Promise<Record<string, unknown>> {
+async function readJsonResponse(
+  response: Response,
+  label: string,
+  errorCode: "api-contract" | "upload-failed" = "api-contract",
+): Promise<Record<string, unknown>> {
   try {
     const value = await response.json() as unknown;
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("响应不是 JSON 对象");
     return value as Record<string, unknown>;
   } catch (error) {
-    throw new AppError("upload-failed", `${label}响应不是有效 JSON`, { cause: error, retryable: true });
+    throw new AppError(errorCode, `${label}响应不是有效 JSON`, { cause: error, retryable: true });
   }
 }
 

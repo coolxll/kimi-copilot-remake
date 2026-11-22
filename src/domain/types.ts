@@ -116,6 +116,6 @@ export function createDefaultSettings(): AppSettingsV2 {
     version: 2,
     defaultProvider: "kimi-web",
     promptOverride: undefined,
-    openAICompatible: { ...DEFAULT_OPENAI_CONFIG },
+    openAICompatible: undefined,
   };
 }

@@ -1,4 +1,4 @@
-import { AppError } from "../../domain/errors";
+import { AppError, isAbortError } from "../../domain/errors";
 import type {
   OpenAICompatibleConfig,
   OpenAICompatibleSecret,
@@ -27,6 +27,7 @@ export interface TestConnectionResult {
 }
 
 const MIN_CONTEXT_CHARS = 2_000;
+const MAX_REDUCTION_ROUNDS = 16;
 
 export class OpenAICompatibleProvider implements SummaryProvider {
   readonly id = "openai-compatible" as const;
@@ -82,10 +83,15 @@ export class OpenAICompatibleProvider implements SummaryProvider {
 
     let reductionRound = 0;
     while (summaries.length > 1) {
+      if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
       reductionRound += 1;
+      if (reductionRound > MAX_REDUCTION_ROUNDS) {
+        throw new AppError("api-unavailable", "分块摘要归并轮次超过上限");
+      }
       const groups = groupForReduction(summaries, this.config.chunkChars);
       summaries.length = 0;
       for (let index = 0; index < groups.length; index += 1) {
+        if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
         yield { type: "phase", phase: "summarizing", current: index + 1, total: groups.length };
         const merged = groups[index].join("\n\n--- 局部摘要分隔 ---\n\n");
         summaries.push(await this.summarizeChunk(
@@ -241,7 +247,7 @@ export class OpenAICompatibleProvider implements SummaryProvider {
         await response.body?.cancel().catch(() => undefined);
         await waitBeforeRetry(response, attempt, signal);
       } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") throw error;
+        if (signal?.aborted || isAbortError(error)) throw error;
         lastError = error;
         if (attempt === 2) break;
         await waitBeforeRetry(undefined, attempt, signal);
@@ -271,6 +277,7 @@ export class OpenAICompatibleProvider implements SummaryProvider {
 }
 
 async function waitBeforeRetry(response: Response | undefined, attempt: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
   const retryAfter = response?.headers.get("Retry-After");
   const parsedSeconds = retryAfter ? Number(retryAfter) : NaN;
   const parsedDate = retryAfter && !Number.isFinite(parsedSeconds) ? Date.parse(retryAfter) : NaN;
@@ -279,12 +286,16 @@ async function waitBeforeRetry(response: Response | undefined, attempt: number, 
     : Number.isFinite(parsedDate)
       ? Math.max(0, parsedDate - Date.now())
       : NaN;
-  const delay = Number.isFinite(retryAfterMs) ? Math.min(retryAfterMs, 30_000) : attempt === 0 ? 1_000 : 3_000;
+  const delay = Number.isFinite(retryAfterMs) ? Math.min(Math.max(0, retryAfterMs), 30_000) : attempt === 0 ? 1_000 : 3_000;
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(resolve, delay);
-    signal?.addEventListener("abort", () => {
+    const onAbort = () => {
       clearTimeout(timer);
-      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    }, { once: true });
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delay);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }

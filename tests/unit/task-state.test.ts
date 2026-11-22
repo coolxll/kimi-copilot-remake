@@ -37,4 +37,11 @@ describe("summary task state", () => {
     state = taskReducer(state, { type: "warning", message: "重复的警告" });
     expect(state).toMatchObject({ status: "loading", warnings: ["重复的警告"] });
   });
+
+  it("translates the extracting phase into a localized label", () => {
+    let state = initialTaskState();
+    state = taskReducer(state, { type: "start", provider: "kimi-web" });
+    state = taskReducer(state, { type: "phase", phase: "extracting" });
+    expect(state).toMatchObject({ status: "loading", phase: "正在提取页面内容" });
+  });
 });

@@ -66,5 +66,12 @@ export function groupForReduction(texts: string[], chunkChars: number): string[]
     currentLength += text.length + (current.length > 1 ? 2 : 0);
   }
   if (current.length) groups.push(current);
+  if (texts.length > 1 && groups.length >= texts.length) {
+    const paired: string[][] = [];
+    for (let index = 0; index < texts.length; index += 2) {
+      paired.push(texts.slice(index, index + 2));
+    }
+    return paired;
+  }
   return groups;
 }

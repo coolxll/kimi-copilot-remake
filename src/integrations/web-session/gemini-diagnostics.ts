@@ -143,6 +143,15 @@ export function summarizeGeminiStructure(value: unknown, depth = 0): unknown {
   return { type: typeof value };
 }
 
+const SAFE_DIAGNOSTIC_KEYS = new Set([
+  "payloadVariant",
+  "hasAtValue",
+  "hasBlValue",
+  "hasFSid",
+  "textLength",
+  "contentType",
+]);
+
 export function sanitizeDiagnosticDetails(value: unknown, depth = 0): unknown {
   if (depth >= MAX_DETAIL_DEPTH) return { type: "truncated" };
   if (value === null || typeof value === "number" || typeof value === "boolean") return value;
@@ -151,7 +160,7 @@ export function sanitizeDiagnosticDetails(value: unknown, depth = 0): unknown {
   if (typeof value === "object") {
     const result: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value as Record<string, unknown>).slice(0, 48)) {
-      if (/cookie|authorization|token|secret|password|prompt|body|payload|request|response|content|text|f\.req|atvalue|blvalue|fsid/i.test(key)) {
+      if (!SAFE_DIAGNOSTIC_KEYS.has(key) && /cookie|authorization|token|secret|password|prompt|body|payload|request|response|content|text|f\.req|atvalue|blvalue|fsid/i.test(key)) {
         result[key] = "<redacted>";
       } else {
         result[key] = sanitizeDiagnosticDetails(child, depth + 1);

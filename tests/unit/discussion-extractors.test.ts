@@ -15,8 +15,16 @@ describe("Discourse URL helpers", () => {
       basePath: "/forum",
       topicId: "123",
     });
+    expect(parseDiscourseTopicUrl("https://forum.example.com/t/123/45")).toMatchObject({
+      topicId: "123",
+      postNumber: 45,
+      canonicalUrl: "https://forum.example.com/t/123/45",
+    });
     expect(parseDiscourseTopicUrl("https://example.com/topic/123")).toBeUndefined();
     expect(parseDiscourseTopicUrl("https://example.com/t/slug/not-an-id")).toBeUndefined();
+    expect(parseDiscourseTopicUrl("https://example.com/t/123/not-a-post")).toBeUndefined();
+    expect(parseDiscourseTopicUrl("https://example.com/t/123/45/extra")).toBeUndefined();
+    expect(parseDiscourseTopicUrl("https://example.com/t/slug/123/not-a-post")).toBeUndefined();
   });
 
   it("builds same-origin topic, post batch, and direct-reply endpoints", () => {

@@ -43,3 +43,32 @@ export function toAppError(error: unknown): AppError {
   if (error instanceof Error) return new AppError("api-unavailable", error.message, { cause: error });
   return new AppError("api-unavailable", "未知错误", { cause: error });
 }
+
+export interface SerializedAppError {
+  code: AppErrorCode;
+  message: string;
+  retryable: boolean;
+  externalUrl?: string;
+}
+
+export function serializeAppError(error: unknown, fallbackMessage = "请求失败"): SerializedAppError {
+  if (error && typeof error === "object") {
+    const value = error as { code?: unknown; message?: unknown; retryable?: unknown; externalUrl?: unknown };
+    if (typeof value.code === "string" && typeof value.message === "string") {
+      return {
+        code: value.code as AppErrorCode,
+        message: value.message,
+        retryable: value.retryable === true,
+        ...(typeof value.externalUrl === "string" ? { externalUrl: value.externalUrl } : {}),
+      };
+    }
+  }
+  return { code: "api-unavailable", message: error instanceof Error ? error.message : fallbackMessage, retryable: true };
+}
+
+export function deserializeAppError(error: SerializedAppError): AppError {
+  return new AppError(error.code, error.message, {
+    retryable: error.retryable,
+    ...(error.externalUrl ? { externalUrl: error.externalUrl } : {}),
+  });
+}

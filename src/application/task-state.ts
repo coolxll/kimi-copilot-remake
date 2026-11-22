@@ -67,6 +67,7 @@ export function taskReducer(state: TaskState, action: TaskAction): TaskState {
 
 function phaseLabel(phase: string): string {
   switch (phase) {
+    case "extracting": return "正在提取页面内容";
     case "uploading": return "正在上传内容";
     case "chunking": return "正在拆分内容";
     case "summarizing": return "正在生成总结";

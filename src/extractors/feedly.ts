@@ -7,7 +7,6 @@ import type { ContentExtractor, ExtractorDescriptor } from "./extractor";
 import { fetchFeedlyEntry, parseFeedlyEntryId, type FeedlyEntryContent } from "../platform/chrome/feedly";
 
 const FEEDLY_MIN_TEXT = 80;
-const FEEDLY_READY_TEXT = 180;
 
 export interface FeedlyCandidateSnapshot {
   frameUrl: string;
@@ -317,6 +316,7 @@ async function executeFeedlyScript(
 }
 
 function collectFeedlyFrame(expectedEntryId: string | null): FeedlyFrameSnapshot {
+  const FEEDLY_READY_TEXT = 180;
   const normalize = (value: string): string => value
     .replace(/\u00a0/g, " ")
     .replace(/[ \t]+\n/g, "\n")

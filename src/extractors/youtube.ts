@@ -10,6 +10,7 @@ import {
 } from "../domain/youtube";
 import type { ContentExtractor, ExtractorDescriptor } from "./extractor";
 import type { ExtractedDocument, PageContext } from "../domain/types";
+import { throwIfAborted, withAbort } from "../shared/abort";
 import { safeFilename } from "../shared/filename";
 
 interface YoutubePageSnapshot {
@@ -32,6 +33,7 @@ interface YoutubePlayerResponse {
     reason?: string;
   };
   videoDetails?: {
+    videoId?: string;
     title?: string;
     shortDescription?: string;
   };
@@ -77,48 +79,51 @@ export class YoutubeExtractor implements ContentExtractor {
 
     let page: YoutubePageSnapshot | undefined;
     try {
-      const result = await browser.scripting.executeScript({
-        target: { tabId: context.tabId },
-        world: "MAIN",
-        func: async (): Promise<YoutubePageSnapshot> => {
-          type YoutubeWindow = Window & {
-            ytInitialPlayerResponse?: YoutubePlayerResponse;
-            ytplayer?: {
-              config?: {
-                args?: { player_response?: string };
-                player_response?: string;
+      const result = await withAbort(
+        browser.scripting.executeScript({
+          target: { tabId: context.tabId },
+          world: "MAIN",
+          func: async (): Promise<YoutubePageSnapshot> => {
+            type YoutubeWindow = Window & {
+              ytInitialPlayerResponse?: YoutubePlayerResponse;
+              ytplayer?: {
+                config?: {
+                  args?: { player_response?: string };
+                  player_response?: string;
+                };
+              };
+              ytcfg?: {
+                get?: (key: string) => unknown;
+                data_?: Record<string, unknown>;
               };
             };
-            ytcfg?: {
-              get?: (key: string) => unknown;
-              data_?: Record<string, unknown>;
+
+            const normalize = (value: string): string => value.replace(/\s+/g, " ").trim();
+            const parsePlayerResponse = (value: string | undefined): YoutubePlayerResponse | undefined => {
+              if (!value) return undefined;
+              try {
+                const parsed: unknown = JSON.parse(value);
+                return parsed && typeof parsed === "object" ? parsed as YoutubePlayerResponse : undefined;
+              } catch {
+                return undefined;
+              }
             };
-          };
 
-          const normalize = (value: string): string => value.replace(/\s+/g, " ").trim();
-          const parsePlayerResponse = (value: string | undefined): YoutubePlayerResponse | undefined => {
-            if (!value) return undefined;
-            try {
-              const parsed: unknown = JSON.parse(value);
-              return parsed && typeof parsed === "object" ? parsed as YoutubePlayerResponse : undefined;
-            } catch {
-              return undefined;
-            }
-          };
-
-          const win = window as YoutubeWindow;
-          const pageUrl = new URL(location.href);
-          const videoId = pageUrl.searchParams.get("v")
-            ?? pageUrl.pathname.match(/\/(?:shorts|live|embed)\/([^/?]+)/)?.[1]
-            ?? (pageUrl.hostname === "youtu.be" ? pageUrl.pathname.slice(1).split("/")[0] : undefined);
-          const app = document.querySelector("ytd-app") as (HTMLElement & { data?: { playerResponse?: YoutubePlayerResponse } }) | null;
-          const config = win.ytplayer?.config;
-          let playerResponses = [
-            app?.data?.playerResponse,
-            win.ytInitialPlayerResponse,
-            parsePlayerResponse(config?.args?.player_response),
-            parsePlayerResponse(config?.player_response),
-          ].filter((response): response is YoutubePlayerResponse => Boolean(response));
+            const win = window as YoutubeWindow;
+            const pageUrl = new URL(location.href);
+            const videoId = pageUrl.searchParams.get("v")
+              ?? pageUrl.pathname.match(/\/(?:shorts|live|embed)\/([^/?]+)/)?.[1]
+              ?? (pageUrl.hostname === "youtu.be" ? pageUrl.pathname.slice(1).split("/")[0] : undefined);
+            const app = document.querySelector("ytd-app") as (HTMLElement & { data?: { playerResponse?: YoutubePlayerResponse } }) | null;
+            const config = win.ytplayer?.config;
+            let playerResponses = [
+              app?.data?.playerResponse,
+              win.ytInitialPlayerResponse,
+              parsePlayerResponse(config?.args?.player_response),
+              parsePlayerResponse(config?.player_response),
+            ].filter((response): response is YoutubePlayerResponse =>
+              response !== undefined && (!videoId || response.videoDetails?.videoId === videoId),
+            );
 
           const collectTracks = (responses: readonly YoutubePlayerResponse[]): YoutubeCaptionTrack[] => {
             const tracks: YoutubeCaptionTrack[] = [];
@@ -213,7 +218,9 @@ export class YoutubeExtractor implements ContentExtractor {
             playabilityReason: playability?.reason,
           };
         },
-      });
+        }),
+        signal,
+      );
       page = result[0]?.result;
     } catch (error) {
       if (signal.aborted) throw error;
@@ -236,12 +243,13 @@ export class YoutubeExtractor implements ContentExtractor {
       for (const format of formats) {
         throwIfAborted(signal);
         try {
-          const payload = await fetchYoutubeCaptionPayload(context.tabId, candidate.baseUrl, format);
+          const payload = await fetchYoutubeCaptionPayload(context.tabId, candidate.baseUrl, format, signal);
           captionRequestSucceeded = true;
           transcript = parseYoutubeTranscript(payload.body);
           if (transcript) return;
           lastCaptionDiagnostic = describeYoutubeCaptionResponse(payload, candidate.baseUrl, format);
         } catch (error) {
+          if (signal.aborted) throw error;
           lastCaptionError = error;
         }
       }
@@ -256,26 +264,30 @@ export class YoutubeExtractor implements ContentExtractor {
     }
     await tryCaptionTrack(track);
     if (!transcript && (track || page.captionRequestUrls.length > 0)) {
+      throwIfAborted(signal);
       // The web client can expose a real caption track whose timedtext URL is
       // PO-token gated. YouTube's own transcript panel already has the token
       // and renders the complete transcript in the page, so use that as the
       // browser-native fallback before trying other InnerTube clients.
       try {
-        transcript = await fetchYoutubeTranscriptFromPage(context.tabId);
+        transcript = await fetchYoutubeTranscriptFromPage(context.tabId, signal);
       } catch (error) {
+        if (signal.aborted) throw error;
         lastCaptionError = error;
       }
     }
     if (!transcript && track) {
+      throwIfAborted(signal);
       try {
         // YouTube may expose a web caption track that requires a PO Token while
         // another player client exposes the same subtitles as a plain URL.
-        const fallbackTracks = await fetchYoutubeAlternativeCaptionTracks(context.tabId);
+        const fallbackTracks = await fetchYoutubeAlternativeCaptionTracks(context.tabId, signal);
         for (const fallbackTrack of fallbackTracks) {
           await tryCaptionTrack(fallbackTrack);
           if (transcript) break;
         }
       } catch (error) {
+        if (signal.aborted) throw error;
         lastCaptionError = error;
       }
     }
@@ -299,45 +311,50 @@ async function fetchYoutubeCaptionPayload(
   tabId: number,
   baseUrl: string,
   format: YoutubeCaptionFormat,
+  signal: AbortSignal,
 ): Promise<YoutubeCaptionPayload> {
+  throwIfAborted(signal);
   const serializedBaseUrl = format === "strip-format" ? stripYoutubeCaptionFormat(baseUrl) : baseUrl;
-  const result = await browser.scripting.executeScript({
-    target: { tabId },
-    world: "MAIN",
-    func: async (url: string, requestedFormat: YoutubeCaptionFormat): Promise<YoutubeCaptionPayload> => {
-      // Preserve the signed URL byte-for-byte. Only remove/replace fmt for
-      // fallback formats; avoid URLSearchParams because it re-serializes
-      // signed query values and YouTube can then return an empty 200 response.
-      let targetUrl = requestedFormat === "strip-format"
-        ? url.replace(/([?&])fmt=[^&#]*/i, "").replace("?&", "?").replace(/[?&]$/, "")
-        : url;
-      if (requestedFormat && requestedFormat !== "strip-format") {
-        const encodedFormat = encodeURIComponent(requestedFormat);
-        const formatPattern = /([?&])fmt=[^&]*/i;
-        targetUrl = formatPattern.test(targetUrl)
-          ? targetUrl.replace(formatPattern, `$1fmt=${encodedFormat}`)
-          : `${targetUrl}${targetUrl.includes("?") ? "&" : "?"}fmt=${encodedFormat}`;
-      }
-      const target = new URL(targetUrl, location.href);
-      const credentials = target.origin === location.origin ? "include" : "omit";
-      // Use the raw string for fetch as well; `URL#href` can normalize an
-      // otherwise valid signed query before it reaches YouTube.
-      const response = await fetch(targetUrl, {
-        credentials,
-        headers: {
-          Accept: "text/plain, text/vtt, application/xml, application/json;q=0.9, */*;q=0.8",
-          "Accept-Language": document.documentElement.lang || navigator.language || "en-US",
-        },
-      });
-      if (!response.ok) throw new Error(`YouTube 字幕请求失败（HTTP ${response.status}）`);
-      return {
-        body: await response.text(),
-        status: response.status,
-        contentType: response.headers.get("content-type") || "",
-      };
-    },
-    args: [serializedBaseUrl, format],
-  });
+  const result = await withAbort(
+    browser.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: async (url: string, requestedFormat: YoutubeCaptionFormat): Promise<YoutubeCaptionPayload> => {
+        // Preserve the signed URL byte-for-byte. Only remove/replace fmt for
+        // fallback formats; avoid URLSearchParams because it re-serializes
+        // signed query values and YouTube can then return an empty 200 response.
+        let targetUrl = requestedFormat === "strip-format"
+          ? url.replace(/([?&])fmt=[^&#]*/i, "").replace("?&", "?").replace(/[?&]$/, "")
+          : url;
+        if (requestedFormat && requestedFormat !== "strip-format") {
+          const encodedFormat = encodeURIComponent(requestedFormat);
+          const formatPattern = /([?&])fmt=[^&]*/i;
+          targetUrl = formatPattern.test(targetUrl)
+            ? targetUrl.replace(formatPattern, `$1fmt=${encodedFormat}`)
+            : `${targetUrl}${targetUrl.includes("?") ? "&" : "?"}fmt=${encodedFormat}`;
+        }
+        const target = new URL(targetUrl, location.href);
+        const credentials = target.origin === location.origin ? "include" : "omit";
+        // Use the raw string for fetch as well; `URL#href` can normalize an
+        // otherwise valid signed query before it reaches YouTube.
+        const response = await fetch(targetUrl, {
+          credentials,
+          headers: {
+            Accept: "text/plain, text/vtt, application/xml, application/json;q=0.9, */*;q=0.8",
+            "Accept-Language": document.documentElement.lang || navigator.language || "en-US",
+          },
+        });
+        if (!response.ok) throw new Error(`YouTube 字幕请求失败（HTTP ${response.status}）`);
+        return {
+          body: await response.text(),
+          status: response.status,
+          contentType: response.headers.get("content-type") || "",
+        };
+      },
+      args: [serializedBaseUrl, format],
+    }),
+    signal,
+  );
   const payload = result[0]?.result;
   if (!payload || typeof payload !== "object" || typeof payload.body !== "string") {
     throw new Error("YouTube 字幕响应为空");
@@ -350,11 +367,13 @@ async function fetchYoutubeCaptionPayload(
  * for current web tracks: the page can mint/use the PO token internally, while
  * an extension-created fetch of the same baseUrl cannot.
  */
-async function fetchYoutubeTranscriptFromPage(tabId: number): Promise<string> {
-  const result = await browser.scripting.executeScript({
-    target: { tabId },
-    world: "MAIN",
-    func: async (): Promise<string> => {
+async function fetchYoutubeTranscriptFromPage(tabId: number, signal: AbortSignal): Promise<string> {
+  throwIfAborted(signal);
+  const result = await withAbort(
+    browser.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: async (): Promise<string> => {
       const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
       const normalize = (value: string): string => value.replace(/\s+/g, " ").trim();
       const visible = (element: Element): boolean => Boolean((element as HTMLElement).getClientRects().length);
@@ -373,6 +392,7 @@ async function fetchYoutubeTranscriptFromPage(tabId: number): Promise<string> {
         const candidate = element as HTMLElement;
         return normalize(candidate.innerText || element.textContent || "");
       };
+      const isTimestampOnly = (value: string): boolean => /^\s*\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*$/.test(value);
       const parseTimestamp = (value: string): number | undefined => {
         const match = value.match(/(?:^|\s)(\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)(?:\s|$)/);
         if (!match) return undefined;
@@ -416,9 +436,9 @@ async function fetchYoutubeTranscriptFromPage(tabId: number): Promise<string> {
               .split(/\r?\n/)
               .map(normalize)
               .filter(Boolean);
-            if (!text) text = rawLines.filter((line) => parseTimestamp(line) === undefined).join(" ");
+            if (!text) text = rawLines.filter((line) => !isTimestampOnly(line)).join(" ");
           }
-          if (!text || parseTimestamp(text) !== undefined) continue;
+          if (!text || isTimestampOnly(text)) continue;
           const key = `${start}|${text}`;
           if (seen.has(key)) continue;
           seen.add(key);
@@ -522,8 +542,10 @@ async function fetchYoutubeTranscriptFromPage(tabId: number): Promise<string> {
         await sleep(300);
       }
       return "";
-    },
-  });
+      },
+    }),
+    signal,
+  );
   const transcript = result[0]?.result;
   return typeof transcript === "string" ? transcript : "";
 }
@@ -543,11 +565,13 @@ function describeYoutubeCaptionResponse(
   return `字幕 HTTP ${payload.status} 返回 ${contentType}（${payload.body.length.toLocaleString()} 字符；${formatLabel}），解析器未识别`;
 }
 
-async function fetchYoutubeAlternativeCaptionTracks(tabId: number): Promise<YoutubeCaptionTrack[]> {
-  const result = await browser.scripting.executeScript({
-    target: { tabId },
-    world: "MAIN",
-    func: async (): Promise<YoutubeCaptionTrack[]> => {
+async function fetchYoutubeAlternativeCaptionTracks(tabId: number, signal: AbortSignal): Promise<YoutubeCaptionTrack[]> {
+  throwIfAborted(signal);
+  const result = await withAbort(
+    browser.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: async (): Promise<YoutubeCaptionTrack[]> => {
       type YoutubeWindow = Window & {
         ytcfg?: {
           get?: (key: string) => unknown;
@@ -653,8 +677,10 @@ async function fetchYoutubeAlternativeCaptionTracks(tabId: number): Promise<Yout
         }
       }
       return tracks;
-    },
-  });
+      },
+    }),
+    signal,
+  );
   const tracks = result[0]?.result;
   return Array.isArray(tracks) ? tracks : [];
 }
@@ -682,8 +708,4 @@ function buildYoutubeWarnings(
     if (captionDiagnostic) warnings.push(`字幕读取详情：${captionDiagnostic}`);
   }
   return warnings;
-}
-
-function throwIfAborted(signal: AbortSignal): void {
-  if (signal.aborted) throw new AppError("cancelled", "已取消");
 }

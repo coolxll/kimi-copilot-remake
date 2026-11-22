@@ -1,4 +1,4 @@
-import { AppError } from "../../domain/errors";
+import { AppError, isAbortError } from "../../domain/errors";
 import type { SettingsRepository } from "../../platform/chrome/storage";
 import type { SummaryEvent, SummaryProvider, SummaryRequest } from "../../domain/types";
 import { trimSourceToLimit } from "../openai-compatible/chunking";
@@ -61,6 +61,13 @@ export class KimiProvider implements SummaryProvider {
         if (status !== "parsed") throw new AppError("parse-failed", `Kimi 文件解析状态：${status}`);
         fileId = file.id;
       } catch (error) {
+        if (
+          signal.aborted
+          || isAbortError(error)
+          || (error instanceof AppError && (error.code === "cancelled" || error.code === "auth-required"))
+        ) {
+          throw error;
+        }
         if (!sourceText.trim()) throw error;
         console.warn("Kimi 文件上传解析失败，已退回正文截断方式:", error);
         const detail = error instanceof Error ? error.message : String(error);

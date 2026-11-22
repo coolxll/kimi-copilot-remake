@@ -4,7 +4,7 @@ import { AppError, toAppError } from "../../domain/errors";
 import type { DocumentKind, ExtractedDocument, PageContext } from "../../domain/types";
 import type { ExtractorDescriptor } from "../../extractors/extractor";
 import { createExtractorRegistry, selectExtractor } from "../../extractors/registry";
-import { ensurePageHostPermission } from "../../platform/chrome/permissions";
+import { ensurePageHostPermission, hasPageHostPermission } from "../../platform/chrome/permissions";
 import { createAppServices } from "../../application/services";
 import "../styles.css";
 
@@ -126,7 +126,13 @@ export function ExtractorTestApp() {
       if (typeof tab.id !== "number" || typeof tab.url !== "string" || !isTestableUrl(tab.url)) {
         throw new AppError("unsupported-page", "测试页面加载后跳转到了不支持的地址");
       }
-      await ensurePageHostPermission(tab.url);
+      if (!(await hasPageHostPermission(tab.url))) {
+        const redirectedOrigin = new URL(tab.url).origin;
+        throw new AppError(
+          "host-permission-denied",
+          `页面已跳转到未授权的站点 ${redirectedOrigin}；请重新点击“开始提取”或选择该标签页以授予访问权限`,
+        );
+      }
       const context: PageContext = { tabId: tab.id, url: tab.url, title: tab.title };
       const extractor = await selectExtractor(createExtractorRegistry(), context, controller.signal);
       const document = await extractor.extract(context, controller.signal);

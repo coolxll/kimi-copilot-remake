@@ -38,4 +38,36 @@ describe("Gemini diagnostics", () => {
     });
     expect(JSON.stringify(sanitizeDiagnosticDetails({ body: "PROJECT_OK", cookie: "secret" }))).not.toContain("PROJECT_OK");
   });
+
+  it("preserves allowlisted diagnostic metadata fields while redacting sensitive values", () => {
+    const details = sanitizeDiagnosticDetails({
+      payloadVariant: "minimal-v1",
+      hasAtValue: true,
+      hasBlValue: true,
+      hasFSid: false,
+      textLength: 42,
+      contentType: "application/json; charset=utf-8",
+      atValue: "secret-at",
+      blValue: "secret-bl",
+      fSid: "secret-sid",
+      payload: "secret-payload",
+      text: "secret-text",
+      content: "secret-content",
+    });
+
+    expect(details).toEqual({
+      payloadVariant: "minimal-v1",
+      hasAtValue: true,
+      hasBlValue: true,
+      hasFSid: false,
+      textLength: 42,
+      contentType: "application/json; charset=utf-8",
+      atValue: "<redacted>",
+      blValue: "<redacted>",
+      fSid: "<redacted>",
+      payload: "<redacted>",
+      text: "<redacted>",
+      content: "<redacted>",
+    });
+  });
 });

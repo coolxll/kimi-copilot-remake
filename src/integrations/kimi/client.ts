@@ -159,6 +159,9 @@ export class KimiClient {
   }
 
   private async waitForParseSse(fileId: string, signal: AbortSignal, timeoutMs = 30_000): Promise<string> {
+    if (signal.aborted) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
     const sseController = new AbortController();
     const timeoutId = setTimeout(() => {
       sseController.abort(new AppError("parse-failed", "Kimi 文件解析流等待超时"));
@@ -248,22 +251,25 @@ export class KimiClient {
   private async request(path: string, init: RequestInit): Promise<Response> {
     const signal = init.signal;
     await withAbort(this.ensureAccessToken(), signal ?? undefined);
-    const defaultHeaders: Record<string, string> = {
-      Referer: "https://www.kimi.com/",
-      Authorization: `Bearer ${this.accessToken}`,
+    const execute = () => {
+      const defaultHeaders: Record<string, string> = {
+        Referer: "https://www.kimi.com/",
+        Authorization: `Bearer ${this.accessToken}`,
+      };
+      if (!(init.body instanceof FormData)) {
+        defaultHeaders["Content-Type"] = "application/json";
+      }
+      return fetch(`https://www.kimi.com${path}`, {
+        ...init,
+        headers: {
+          ...defaultHeaders,
+          ...init.headers,
+        },
+      });
     };
-    if (!(init.body instanceof FormData)) {
-      defaultHeaders["Content-Type"] = "application/json";
-    }
-    const execute = () => fetch(`https://www.kimi.com${path}`, {
-      ...init,
-      headers: {
-        ...defaultHeaders,
-        ...init.headers,
-      },
-    });
     const response = await execute();
     if (response.status !== 401) return response;
+    await response.body?.cancel().catch(() => undefined);
     if (!this.refreshToken) {
       throw new AppError("auth-required", "Kimi 登录凭证已失效，请重新登录");
     }

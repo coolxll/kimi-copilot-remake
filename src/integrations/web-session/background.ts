@@ -1,8 +1,9 @@
 import { browser } from "wxt/browser";
 import { AppError, toAppError } from "../../domain/errors";
 import type { WebSessionCredential, WebSessionProviderId } from "../../domain/types";
-import { createSettingsRepository } from "../../platform/chrome/storage";
+import { createSettingsRepository, type SettingsRepository } from "../../platform/chrome/storage";
 import { streamChatGptWebRpc } from "./chatgpt-rpc";
+import { WebSessionClient } from "./client";
 import { streamDeepSeekWebRpc } from "./deepseek-rpc";
 import {
   fetchGeminiPageContext,
@@ -17,11 +18,14 @@ import {
   type GeminiDiagnosticMode,
 } from "./gemini-diagnostics";
 import {
+  isWebSessionLoginCancelMessage,
+  isWebSessionLoginMessage,
   isWebSessionPortRequest,
   serializeAppError,
   WEB_SESSION_PORT_NAME,
   type WebSessionFileMetadata,
   type WebSessionFilePayload,
+  type WebSessionLoginResponse,
   type WebSessionPortRequest,
   type WebSessionPortMessage,
 } from "./messages";
@@ -36,8 +40,43 @@ interface WebSessionPortLike {
 const CONNECTION_TEST_PROMPT = "只回复 PROJECT_OK";
 const MAX_WEB_SESSION_FILE_BYTES = 100 * 1024 * 1024;
 
-export function installWebSessionBackground(): void {
-  const storage = createSettingsRepository();
+export function installWebSessionBackground(storage: SettingsRepository = createSettingsRepository()): void {
+  const client = new WebSessionClient(storage);
+  const loginRequests = new Map<string, AbortController>();
+
+  browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (isWebSessionLoginCancelMessage(message)) {
+      loginRequests.get(message.requestId)?.abort(new DOMException("Aborted", "AbortError"));
+      return undefined;
+    }
+    if (!isWebSessionLoginMessage(message)) return undefined;
+    const controller = new AbortController();
+    loginRequests.set(message.requestId, controller);
+    void client.openLoginDirectly(
+      message.providerId,
+      message.timeoutMs,
+      controller.signal,
+      typeof message.sourceTabId === "number" ? { sourceTabId: message.sourceTabId } : undefined,
+    )
+      .then(() => {
+        if (!controller.signal.aborted) {
+          safeSendResponse(sendResponse, { ok: true } satisfies WebSessionLoginResponse);
+        }
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted && !isAbortError(error)) {
+          safeSendResponse(sendResponse, {
+            ok: false,
+            error: serializeAppError(toAppError(error)),
+          } satisfies WebSessionLoginResponse);
+        }
+      })
+      .finally(() => {
+        loginRequests.delete(message.requestId);
+      });
+    return true;
+  });
+
   browser.runtime.onConnect.addListener((port) => {
     if (port.name !== WEB_SESSION_PORT_NAME) return;
     handlePort(port as unknown as WebSessionPortLike, storage);
@@ -421,6 +460,14 @@ function providerLabel(providerId: WebSessionProviderId): string {
   if (providerId === "chatgpt-web") return "ChatGPT Web";
   if (providerId === "gemini-web") return "Gemini Web";
   return "DeepSeek Web";
+}
+
+function safeSendResponse(sendResponse: (response?: unknown) => void, payload: WebSessionLoginResponse): void {
+  try {
+    sendResponse(payload);
+  } catch {
+    // The caller page (for example, a tab-specific side panel) may have closed mid-login.
+  }
 }
 
 function isAbortError(error: unknown): boolean {

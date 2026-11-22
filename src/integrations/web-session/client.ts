@@ -6,7 +6,18 @@ import { ensureChatGptCookiePermission, ensurePageHostPermission, hasPageHostPer
 import { isMissingTabError } from "../../platform/chrome/tab-errors";
 import { abortableDelay, throwIfAborted, withAbort } from "../../shared/abort";
 import type { GeminiDiagnosticEvent, GeminiDiagnosticMode, GeminiDiagnosticReport } from "./gemini-diagnostics";
-import { WEB_SESSION_PORT_NAME, type WebSessionFilePayload, type WebSessionPortMessage } from "./messages";
+import {
+  deserializeAppError,
+  WEB_SESSION_LOGIN_CANCEL_MESSAGE,
+  WEB_SESSION_LOGIN_MESSAGE,
+  WEB_SESSION_PORT_NAME,
+  type SerializedAppError,
+  type WebSessionFilePayload,
+  type WebSessionLoginCancelMessage,
+  type WebSessionLoginMessage,
+  type WebSessionLoginOptions,
+  type WebSessionPortMessage,
+} from "./messages";
 import { getWebSessionSpec } from "./specs";
 
 interface BrowserTab {
@@ -31,11 +42,52 @@ type CaptureResult =
 export class WebSessionClient {
   constructor(private readonly storage: SettingsRepository) {}
 
-  async openLogin(providerId: WebSessionProviderId, timeoutMs = 120_000, signal?: AbortSignal): Promise<void> {
+  async openLogin(
+    providerId: WebSessionProviderId,
+    timeoutMs = 120_000,
+    signal?: AbortSignal,
+    options?: WebSessionLoginOptions,
+  ): Promise<void> {
     if (signal) throwIfAborted(signal);
     const spec = getWebSessionSpec(providerId);
     if (providerId === "chatgpt-web") await ensureChatGptCookiePermission();
     await ensurePageHostPermission(spec.loginUrl);
+    if (signal) throwIfAborted(signal);
+    if (typeof browser.runtime?.sendMessage === "function") {
+      const requestId = generateRequestId();
+      const message: WebSessionLoginMessage = {
+        type: WEB_SESSION_LOGIN_MESSAGE,
+        requestId,
+        providerId,
+        timeoutMs,
+        ...(typeof options?.sourceTabId === "number" ? { sourceTabId: options.sourceTabId } : {}),
+      };
+      const responsePromise = browser.runtime.sendMessage(message) as Promise<unknown>;
+      let response: unknown;
+      try {
+        response = signal ? await withAbort(responsePromise, signal) : await responsePromise;
+      } finally {
+        if (signal?.aborted) {
+          void browser.runtime.sendMessage({
+            type: WEB_SESSION_LOGIN_CANCEL_MESSAGE,
+            requestId,
+          } satisfies WebSessionLoginCancelMessage).catch(() => undefined);
+        }
+      }
+      parseWebSessionLoginResponse(response);
+      return;
+    }
+    await this.openLoginDirectly(providerId, timeoutMs, signal, options);
+  }
+
+  async openLoginDirectly(
+    providerId: WebSessionProviderId,
+    timeoutMs = 120_000,
+    signal?: AbortSignal,
+    options?: WebSessionLoginOptions,
+  ): Promise<void> {
+    if (signal) throwIfAborted(signal);
+    const spec = getWebSessionSpec(providerId);
     const existing = await this.findProviderTab(providerId);
     let created = false;
     let tab: BrowserTab | undefined;
@@ -53,6 +105,7 @@ export class WebSessionClient {
       tab = await browser.tabs.create({ url: spec.loginUrl, active: true }) as unknown as BrowserTab;
     }
     if (typeof tab.id !== "number") throw new AppError("auth-required", `无法打开 ${spec.label} 登录页`);
+    let succeeded = false;
     try {
       await waitForTabReady(tab.id, signal ?? new AbortController().signal, spec.label);
       const deadline = Date.now() + timeoutMs;
@@ -71,6 +124,7 @@ export class WebSessionClient {
         if (result.status === "ok") {
           if (signal) throwIfAborted(signal);
           await this.storage.saveWebSessionCredential(result.credential);
+          succeeded = true;
           return;
         }
         if (result.status === "failed") throw new AppError("api-contract", result.message, { retryable: true });
@@ -80,6 +134,9 @@ export class WebSessionClient {
       throw new AppError("auth-required", `等待 ${spec.label} 登录超时`, { retryable: true });
     } finally {
       if (created) await browser.tabs.remove(tab.id).catch(() => undefined);
+      if (succeeded && typeof options?.sourceTabId === "number") {
+        await browser.tabs.update(options.sourceTabId, { active: true }).catch(() => undefined);
+      }
     }
   }
 
@@ -705,6 +762,17 @@ async function waitForTabReady(tabId: number, signal: AbortSignal, label: string
     await abortableDelay(500, signal);
   }
   throw new AppError("api-unavailable", "登录页面加载超时，请稍后重试", { retryable: true });
+}
+
+function parseWebSessionLoginResponse(response: unknown): void {
+  if (response && typeof response === "object") {
+    const record = response as Record<string, unknown>;
+    if (record.ok === true) return;
+    if (record.ok === false && record.error && typeof record.error === "object") {
+      throw deserializeAppError(record.error as SerializedAppError);
+    }
+  }
+  throw new AppError("api-unavailable", "网页会话后台登录返回了无效结果", { retryable: true });
 }
 
 function closedLoginTabError(label: string, cause: unknown): AppError {

@@ -289,7 +289,7 @@ function parseCaptionTime(value: string | undefined, defaultUnit: "seconds" | "m
 }
 
 function readXmlAttribute(attributes: string, name: string): string | undefined {
-  return new RegExp(`${name}\\s*=\\s*["']([^"']*)["']`, "i").exec(attributes)?.[1];
+  return new RegExp(`(?:^|\\s)${name}\\s*=\\s*["']([^"']*)["']`, "i").exec(attributes)?.[1];
 }
 
 function decodeXmlEntities(value: string): string {

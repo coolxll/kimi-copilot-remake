@@ -20,22 +20,34 @@ export async function runSummary(
   signal: AbortSignal,
   dispatch: (action: TaskAction) => void,
 ): Promise<ExtractedDocument | undefined> {
+  if (signal.aborted) return undefined;
   dispatch({ type: "start", provider: providerId });
   let document: ExtractedDocument | undefined;
   try {
     const provider = await services.getProvider(providerId);
+    if (signal.aborted) return document;
     await provider.validateReady();
+    if (signal.aborted) return document;
     dispatch({ type: "phase", phase: "extracting" });
-    document = providerId === "gemini-web" && isYoutubePageUrl(context.url)
-      ? createDirectYoutubeDocument(context)
-      : await (await selectExtractor(services.extractors, context, signal)).extract(context, signal);
+    if (providerId === "gemini-web" && isYoutubePageUrl(context.url)) {
+      document = createDirectYoutubeDocument(context);
+    } else {
+      const extractor = await selectExtractor(services.extractors, context, signal);
+      if (signal.aborted) return document;
+      document = await extractor.extract(context, signal);
+      if (signal.aborted) return document;
+    }
     const settings = await services.storage.getSettings();
+    if (signal.aborted) return document;
     const prompt = settings.promptOverride?.trim() || DEFAULT_PROMPT;
-    for await (const event of provider.summarize({ document, prompt }, signal)) dispatchEvent(event, dispatch);
+    for await (const event of provider.summarize({ document, prompt }, signal)) {
+      if (signal.aborted) return document;
+      dispatchEvent(event, dispatch);
+    }
     return document;
   } catch (error) {
     const appError = toAppError(error);
-    if (appError.code === "cancelled" || (signal.aborted && appError.code === "api-unavailable")) return document;
+    if (signal.aborted || appError.code === "cancelled") return document;
     if (appError.code === "auth-required" || appError.code === "token-refresh-failed") {
       dispatch({ type: "auth-required", message: appError.message });
       return document;

@@ -111,12 +111,17 @@ export class BilibiliExtractor implements ContentExtractor {
             }
           }
 
+          const stateVideoData = state?.videoData;
+          const stateMatchesRef = Boolean(stateVideoData)
+            && (!ref.bvid || stateVideoData?.bvid?.toUpperCase() === ref.bvid.toUpperCase())
+            && (!ref.aid || String(stateVideoData?.aid ?? "") === String(ref.aid));
+
           return {
             title: normalize(document.title) || "Bilibili 视频",
             description,
             pageText,
             comments,
-            currentCid: state?.videoData?.cid,
+            currentCid: stateMatchesRef ? stateVideoData?.cid : undefined,
           };
         },
         args: [videoRef],

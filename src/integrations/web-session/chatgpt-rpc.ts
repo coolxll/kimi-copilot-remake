@@ -420,16 +420,18 @@ export async function streamChatGptWebRpc(
   let registeredSocket: WebSocket | null = null;
   let socketStream: Promise<{ conversationId?: string }> | undefined;
   const socketExpected: { responseId?: string; conversationId?: string } = {};
+  const deviceId = credential.deviceId || generateRequestId();
+  const requestCredential: ChatGptWebCredential = { ...credential, deviceId };
   try {
-    const context = await prepareChatGptWebConversation(credential, signal);
+    const context = await prepareChatGptWebConversation(requestCredential, signal);
     const authHeaders: Record<string, string> = {
-      ...buildChatGptAuthHeaders(credential),
+      ...buildChatGptAuthHeaders(requestCredential),
       Accept: "text/event-stream",
       "Content-Type": "application/json",
       "Openai-Sentinel-Chat-Requirements-Token": context.requirements.token,
       ...(context.proofToken ? { "Openai-Sentinel-Proof-Token": context.proofToken } : {}),
     };
-    const fileReference = file ? await uploadChatGptWebFile(file, credential, signal) : undefined;
+    const fileReference = file ? await uploadChatGptWebFile(file, requestCredential, signal) : undefined;
     let websocketRequestId: string | undefined;
     if (context.sharedWebsocket) {
       registeredSocket = await openRegisteredSocket(authHeaders, signal, true);
@@ -439,8 +441,11 @@ export async function streamChatGptWebRpc(
     // The shared websocket can start delivering frames as soon as it opens.
     // Attach the reader before POST /conversation so the first body frame is
     // not lost while the handshake response is in flight.
-    if (registeredSocket) socketStream = readWebSocketStream(registeredSocket, signal, onUpdate, socketExpected);
-    const request = buildChatGptWebRequest(prompt, credential.accessToken, {
+    if (registeredSocket) {
+      socketStream = readWebSocketStream(registeredSocket, signal, onUpdate, socketExpected);
+      void socketStream.catch(() => undefined);
+    }
+    const request = buildChatGptWebRequest(prompt, requestCredential.accessToken, {
       model: context.model,
       deviceId: authHeaders["Oai-Device-Id"],
       requirementsToken: context.requirements.token,
@@ -492,6 +497,12 @@ export async function streamChatGptWebRpc(
         const result = await socketStream;
         conversationId = result.conversationId || handshakeConversationId;
       } else if (wssUrl) {
+        if (registeredSocket) {
+          if (registeredSocket.readyState !== WebSocket.CLOSED) registeredSocket.close();
+          await socketStream?.catch(() => undefined);
+          socketStream = undefined;
+          registeredSocket = null;
+        }
         const socket = await connectWebSocket(wssUrl, signal, "json.reliable.webpubsub.azure.v1");
         if (!socket) throw new AppError("api-unavailable", "ChatGPT Web 流连接失败", { retryable: true });
         const result = await readWebSocketStream(socket, signal, onUpdate, {

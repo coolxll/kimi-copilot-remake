@@ -165,29 +165,38 @@ export class XiaohongshuExtractor implements ContentExtractor {
 
           const state = (window as unknown as GlobalState).__INITIAL_STATE__;
           const noteMap = state?.note?.noteDetailMap;
-          const currentNote: InitialStateNote | undefined =
-            (targetId && noteMap?.[targetId]?.note) ||
-            (noteMap ? Object.values(noteMap)[0]?.note : undefined) ||
-            state?.note?.currentNote?.note;
+          const currentNote: InitialStateNote | undefined = targetId
+            ? noteMap?.[targetId]?.note
+            : state?.note?.currentNote?.note;
 
           if (currentNote) {
-            const rawImages = (currentNote.imageList ?? []).flatMap((img) => [
-              img.urlDefault,
-              img.urlOriginal,
-              img.infoList?.[0]?.url,
-            ]).filter((url): url is string => Boolean(url));
+            const title = currentNote.title?.trim() ?? "";
+            const desc = currentNote.desc?.trim() ?? "";
+            const rawImages = (currentNote.imageList ?? [])
+              .map((img) => img.urlOriginal || img.urlDefault || img.infoList?.[0]?.url)
+              .filter((url): url is string => Boolean(url));
 
-            return {
-              title: currentNote.title?.trim() ?? "",
-              desc: currentNote.desc?.trim() ?? "",
-              author: currentNote.user?.nickname?.trim() || currentNote.user?.name?.trim() || "",
-              publishTime: currentNote.time ? new Date(currentNote.time).toISOString() : undefined,
-              likes: currentNote.interactInfo?.likedCount != null ? String(currentNote.interactInfo.likedCount) : undefined,
-              collects: currentNote.interactInfo?.collectedCount != null ? String(currentNote.interactInfo.collectedCount) : undefined,
-              tags: (currentNote.tagList ?? []).map((t) => t.name?.trim() ?? "").filter(Boolean),
-              imageUrls: Array.from(new Set(rawImages)),
-              hasState: true,
-            };
+            if (title || desc || rawImages.length > 0) {
+              let publishTime: string | undefined;
+              if (currentNote.time != null) {
+                const date = new Date(currentNote.time);
+                if (!Number.isNaN(date.getTime())) {
+                  publishTime = date.toISOString();
+                }
+              }
+
+              return {
+                title,
+                desc,
+                author: currentNote.user?.nickname?.trim() || currentNote.user?.name?.trim() || "",
+                publishTime,
+                likes: currentNote.interactInfo?.likedCount != null ? String(currentNote.interactInfo.likedCount) : undefined,
+                collects: currentNote.interactInfo?.collectedCount != null ? String(currentNote.interactInfo.collectedCount) : undefined,
+                tags: (currentNote.tagList ?? []).map((t) => t.name?.trim() ?? "").filter(Boolean),
+                imageUrls: Array.from(new Set(rawImages)),
+                hasState: true,
+              };
+            }
           }
 
           // 2. DOM fallback
@@ -197,8 +206,9 @@ export class XiaohongshuExtractor implements ContentExtractor {
           const domImages = Array.from(
             document.querySelectorAll<HTMLImageElement>(".media-container img, .swiper-slide img, [class*='note-container'] img"),
           )
-            .flatMap((img) => [img.currentSrc, img.src, img.getAttribute("data-src")])
-            .filter((url): url is string => typeof url === "string" && url.length > 0 && !url.startsWith("data:"));
+            .map((img) => [img.currentSrc, img.src, img.getAttribute("data-src")]
+              .find((url): url is string => typeof url === "string" && url.length > 0 && !url.startsWith("data:")))
+            .filter((url): url is string => Boolean(url));
 
           return {
             title,

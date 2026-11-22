@@ -4,9 +4,11 @@ import {
   fetchBilibiliSubtitleInBackground,
   isBilibiliSubtitleMessage,
 } from "../src/platform/chrome/bilibili";
+import { installKimiAuthBackground } from "../src/integrations/kimi/auth";
 import { installWebSessionBackground } from "../src/integrations/web-session/background";
 
 export default defineBackground(() => {
+  installKimiAuthBackground();
   installWebSessionBackground();
   const bilibiliRequests = new Map<string, AbortController>();
 

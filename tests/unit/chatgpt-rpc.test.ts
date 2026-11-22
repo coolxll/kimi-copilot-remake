@@ -273,4 +273,140 @@ describe("ChatGPT Web session RPC", () => {
     expect((completionBody.messages as Array<{ metadata: { attachments: unknown[] } }>)[0].metadata.attachments).toHaveLength(1);
     expect(fetchMock.mock.calls[4]?.[1]?.method).toBe("PUT");
   });
+
+  it("reuses a single generated Oai-Device-Id across all requests when deviceId is absent", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return Promise.resolve(new Response(JSON.stringify({ models: [{ slug: "auto" }] }), { status: 200 }));
+      if (url.includes("/sentinel/chat-requirements")) return Promise.resolve(new Response(JSON.stringify({ token: "requirements-token" }), { status: 200 }));
+      if (url.includes("/accounts/check/")) return Promise.resolve(new Response("{}", { status: 200 }));
+      if (url.endsWith("/backend-api/files")) return Promise.resolve(new Response(JSON.stringify({ file_id: "file_1", upload_url: "https://blob.example/upload" }), { status: 201 }));
+      if (url === "https://blob.example/upload") return Promise.resolve(new Response("", { status: 201 }));
+      if (url.endsWith("/files/file_1/uploaded")) return Promise.resolve(new Response(JSON.stringify({ status: "success" }), { status: 200 }));
+      return Promise.resolve(new Response([
+        'data: {"conversation_id":"conversation-did","message":{"content":{"parts":["PROJECT_OK"]}}}\n',
+        "data: [DONE]\n",
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const file = {
+      name: "notes.txt",
+      type: "text/plain",
+      size: 5,
+      data: new TextEncoder().encode("hello").buffer as ArrayBuffer,
+    };
+    await streamChatGptWebRpc("test", { accessToken: "access-token" }, new AbortController().signal, () => undefined, file);
+
+    const chatGptDeviceIds = (fetchMock.mock.calls as unknown as [RequestInfo | URL, RequestInit | undefined][])
+      .filter(([url]) => String(url).startsWith("https://chatgpt.com/"))
+      .map(([, init]) => (init?.headers as Record<string, string>)["Oai-Device-Id"]);
+    expect(chatGptDeviceIds.length).toBeGreaterThanOrEqual(6);
+    expect(chatGptDeviceIds[0]).toBeTruthy();
+    expect(new Set(chatGptDeviceIds).size).toBe(1);
+  });
+
+  it("closes registeredSocket cleanly before connecting to a fallback wss_url", async () => {
+    class FakeWebSocket {
+      static readonly CLOSED = 3;
+      static readonly CLOSING = 2;
+      static readonly OPEN = 1;
+      static readonly instances: FakeWebSocket[] = [];
+      readonly url: string;
+      readonly protocol?: string;
+      readyState = 0;
+      closedCount = 0;
+      private readonly listeners = new Map<string, Set<(event: { data?: string }) => void>>();
+
+      constructor(url: string, protocol?: string) {
+        this.url = url;
+        this.protocol = protocol;
+        FakeWebSocket.instances.push(this);
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.emit("open", {});
+          if (url === "wss://fallback.example/socket") {
+            setTimeout(() => {
+              this.emit("message", {
+                data: JSON.stringify({
+                  type: "message",
+                  data: {
+                    response_id: "resp-1",
+                    conversation_id: "conv-fallback",
+                    body: 'data: {"conversation_id":"conv-fallback","message":{"content":{"parts":["FALLBACK_OK"]}}}',
+                  },
+                }),
+              });
+              this.emit("message", {
+                data: JSON.stringify({
+                  type: "message",
+                  data: { response_id: "resp-1", conversation_id: "conv-fallback", body: "data: [DONE]" },
+                }),
+              });
+            }, 0);
+          }
+        });
+      }
+
+      addEventListener(type: string, listener: (event: { data?: string }) => void): void {
+        const listeners = this.listeners.get(type) || new Set();
+        listeners.add(listener);
+        this.listeners.set(type, listeners);
+      }
+
+      removeEventListener(type: string, listener: (event: { data?: string }) => void): void {
+        this.listeners.get(type)?.delete(listener);
+      }
+
+      send(): void {}
+
+      close(): void {
+        if (this.readyState >= 2) return;
+        this.closedCount += 1;
+        this.readyState = 3;
+        this.emit("close", {});
+      }
+
+      emit(type: string, event: { data?: string }): void {
+        for (const listener of this.listeners.get(type) || []) listener(event);
+      }
+    }
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/models")) return Promise.resolve(new Response(JSON.stringify({ models: [{ slug: "auto" }] }), { status: 200 }));
+      if (url.includes("/sentinel/chat-requirements")) return Promise.resolve(new Response(JSON.stringify({ token: "requirements-token" }), { status: 200 }));
+      if (url.includes("/accounts/check/")) return Promise.resolve(new Response("shared_websocket", { status: 200 }));
+      if (url.includes("register-websocket")) {
+        return Promise.resolve(new Response(JSON.stringify({ wss_url: "wss://registered.example/socket" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({
+        wss_url: "wss://fallback.example/socket",
+        response_id: "resp-1",
+        conversation_id: "conv-fallback",
+      }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }));
+    });
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const updates: string[] = [];
+    await expect(streamChatGptWebRpc(
+      "test",
+      { accessToken: "access-token" },
+      new AbortController().signal,
+      ({ text }) => updates.push(text),
+    )).resolves.toEqual({ conversationId: "conv-fallback" });
+
+    expect(updates).toEqual(["FALLBACK_OK"]);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(FakeWebSocket.instances[0].readyState).toBe(3);
+    expect(FakeWebSocket.instances[0].closedCount).toBe(1);
+    expect(FakeWebSocket.instances[1].url).toBe("wss://fallback.example/socket");
+  });
 });

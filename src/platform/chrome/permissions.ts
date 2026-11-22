@@ -6,7 +6,21 @@ export function normalizeApiRoot(value: string): string {
 }
 
 export function shouldRevokeApiHostPermission(oldRoot: string | undefined, nextRoot: string | undefined): boolean {
-  return Boolean(oldRoot && (!nextRoot || normalizeApiRoot(oldRoot) !== normalizeApiRoot(nextRoot)));
+  if (!oldRoot) return false;
+  const normalizedOld = normalizeApiRoot(oldRoot);
+  if (!normalizedOld) return false;
+  if (!nextRoot) return true;
+  const normalizedNext = normalizeApiRoot(nextRoot);
+  if (!normalizedNext) return true;
+  try {
+    return new URL(normalizedOld).origin !== new URL(normalizedNext).origin;
+  } catch {
+    return normalizedOld !== normalizedNext;
+  }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
 }
 
 export function validateApiRoot(value: string): URL {
@@ -20,8 +34,7 @@ export function validateApiRoot(value: string): URL {
   } catch (error) {
     throw new AppError("provider-not-configured", "API Root 不是有效 URL", { cause: error });
   }
-  const isLoopback = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]" || url.hostname === "::1";
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHost(url.hostname))) {
     throw new AppError("provider-not-configured", "远程 API Root 必须使用 HTTPS；HTTP 仅允许本机地址");
   }
   if (url.username || url.password || url.search || url.hash) {
@@ -62,6 +75,9 @@ export async function ensurePageHostPermission(value: string): Promise<void> {
   if (url.protocol === "file:") return;
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new AppError("unsupported-page", "测试地址必须是网页、PDF 或本地 file 地址");
+  }
+  if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+    throw new AppError("host-permission-denied", `远程页面必须使用 HTTPS；HTTP 仅允许本机地址（${url.origin}）`);
   }
   const origin = permissionOrigin(url);
   if (await browser.permissions.contains({ origins: [origin] })) return;

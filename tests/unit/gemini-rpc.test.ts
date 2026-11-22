@@ -1,11 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const browserMock = vi.hoisted(() => ({
+  tabs: {
+    query: vi.fn(),
+  },
+  scripting: {
+    executeScript: vi.fn(),
+  },
+}));
+
+vi.mock("wxt/browser", () => ({ browser: browserMock }));
+
 import {
   buildGeminiWebRequest,
   completeGeminiWebRpc,
   extractFromHtml,
   extractGeminiWebContext,
+  fetchGeminiPageContext,
+  getOrFetchGeminiContext,
   parseGeminiLine,
   parseGeminiProtocolErrorCode,
+  readGeminiWebResponse,
   streamGeminiWebRpc,
 } from "../../src/integrations/web-session/gemini-rpc";
 
@@ -33,7 +48,11 @@ function streamFrom(text: string): ReadableStream<Uint8Array> {
 }
 
 describe("Gemini Web RPC", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    browserMock.tabs.query.mockReset();
+    browserMock.scripting.executeScript.mockReset();
+  });
 
   it("extracts the short-lived request context from Gemini HTML", () => {
     const html = '<html lang="zh-CN"><script>"SNlM0e":"at-token","cfb2h":"bl-token","FdrFJe":"sid-token"</script><div data-index="2"></div></html>';
@@ -308,6 +327,175 @@ describe("Gemini Web RPC", () => {
       "## 视频核心总结\n1. 第一要点",
       "## 视频核心总结\n1. 第一要点\n2. 第二要点",
     ]);
+  });
+
+  it("continues parsing Gemini envelopes after non-JSON or metadata-only entries", () => {
+    const metadataOnlyPayload: unknown[] = [];
+    metadataOnlyPayload[1] = ["conversation-meta", "response-meta"];
+    metadataOnlyPayload[4] = [["choice-meta", [""]]];
+
+    const textPayload: unknown[] = [];
+    textPayload[4] = [["choice-final", ["FINAL_TEXT"]]];
+
+    const line = `)]}'${JSON.stringify([
+      ["di", null, "not-valid-json"],
+      ["wrb.fr", null, JSON.stringify(metadataOnlyPayload)],
+      ["wrb.fr", null, JSON.stringify(textPayload)],
+    ])}`;
+
+    expect(parseGeminiLine(line)).toEqual({
+      text: "FINAL_TEXT",
+      thoughts: null,
+      conversationId: "conversation-meta",
+      responseId: "response-meta",
+      choiceId: "choice-final",
+    });
+  });
+
+  it("detects multi-line HTML login pages across stream chunks as auth-required", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode("<!doctype html>\n<html>\n<head><title>Google</title></head>\n"));
+        controller.enqueue(encoder.encode("<body>\n<form action=\"https://accounts.google.com/ServiceLogin\">\n"));
+        controller.enqueue(encoder.encode("<button>Sign in</button>\n</form>\n</body>\n</html>\n"));
+        controller.close();
+      },
+    });
+
+    await expect(readGeminiWebResponse(new Response(stream, { status: 200 })))
+      .rejects.toMatchObject({ code: "auth-required" });
+  });
+
+  it("prefers the Gemini tab matching requestedUser and falls back in auto mode on account mismatch", async () => {
+    browserMock.tabs.query.mockResolvedValueOnce([
+      { id: 10, active: true, url: "https://gemini.google.com/app" },
+      { id: 20, active: false, url: "https://gemini.google.com/u/2/app" },
+    ]);
+    browserMock.scripting.executeScript.mockResolvedValueOnce([
+      {
+        result: {
+          atValue: "at-2",
+          blValue: "bl-2",
+          fSid: "sid-2",
+          locale: "en-US",
+          authUser: "2",
+          accountPrefix: "/u/2",
+        },
+      },
+    ]);
+
+    await expect(fetchGeminiPageContext("2")).resolves.toMatchObject({ authUser: "2", atValue: "at-2" });
+    expect(browserMock.scripting.executeScript).toHaveBeenCalledWith(expect.objectContaining({ target: { tabId: 20 } }));
+
+    // Now simulate only an account-0 tab being open when account 3 is requested
+    browserMock.tabs.query.mockResolvedValueOnce([
+      { id: 10, active: true, url: "https://gemini.google.com/app" },
+    ]);
+    browserMock.scripting.executeScript.mockResolvedValueOnce([
+      {
+        result: {
+          atValue: "at-0",
+          blValue: "bl-0",
+          fSid: "sid-0",
+          locale: "en-US",
+          authUser: "0",
+        },
+      },
+    ]);
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      url: "https://gemini.google.com/u/3/app",
+      text: async () => '<html lang="en-US">"SNlM0e":"at-3","cfb2h":"bl-3","FdrFJe":"sid-3"</html>',
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(getOrFetchGeminiContext(new AbortController().signal, "3", "auto"))
+      .resolves.toMatchObject({ authUser: "3", atValue: "at-3" });
+    expect(fetchMock).toHaveBeenCalledWith("https://gemini.google.com/u/3/app", expect.anything());
+  });
+
+  it("ignores non-numeric authuser query parameter in injected Gemini page context script", async () => {
+    browserMock.tabs.query.mockResolvedValueOnce([
+      { id: 11, active: true, url: "https://gemini.google.com/app?authuser=user@example.com" },
+    ]);
+    browserMock.scripting.executeScript.mockImplementationOnce(async (injection: {
+      func?: (...args: unknown[]) => unknown;
+      args?: unknown[];
+    }) => {
+      const originalLocation = globalThis.location;
+      const originalWindow = globalThis.window;
+      const originalDocument = globalThis.document;
+      vi.stubGlobal("location", {
+        origin: "https://gemini.google.com",
+        pathname: "/app",
+        href: "https://gemini.google.com/app?authuser=user@example.com",
+      });
+      vi.stubGlobal("window", {
+        WIZ_global_data: { SNlM0e: "at-tok", cfb2h: "bl-tok", FdrFJe: "sid-tok" },
+      });
+      vi.stubGlobal("document", {
+        documentElement: { lang: "en-US", outerHTML: "<html lang=\"en-US\"></html>" },
+      });
+      try {
+        return [{ result: injection.func?.(...(injection.args ?? [])) }];
+      } finally {
+        vi.stubGlobal("location", originalLocation);
+        vi.stubGlobal("window", originalWindow);
+        vi.stubGlobal("document", originalDocument);
+      }
+    });
+
+    await expect(fetchGeminiPageContext("0")).resolves.toEqual({
+      atValue: "at-tok",
+      blValue: "bl-tok",
+      fSid: "sid-tok",
+      locale: "en-US",
+      authUser: "0",
+    });
+  });
+
+  it("rethrows abort errors directly in streamGeminiWebRpc and uploadGeminiWebFile", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        url: "https://gemini.google.com/app",
+        text: async () => '<html lang="en-US">"SNlM0e":"at-token","cfb2h":"bl-token","FdrFJe":"sid-token"</html>',
+      })
+      .mockImplementationOnce(async () => {
+        controller.abort(new DOMException("User aborted", "AbortError"));
+        throw controller.signal.reason;
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(streamGeminiWebRpc("test", controller.signal, () => undefined, "0", undefined, { contextSource: "background" }))
+      .rejects.toMatchObject({ name: "AbortError" });
+
+    const uploadController = new AbortController();
+    const uploadFetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        url: "https://gemini.google.com/app",
+        text: async () => '<html lang="en-US">"SNlM0e":"at-token","cfb2h":"bl-token","FdrFJe":"sid-token"</html>',
+      })
+      .mockImplementationOnce(async () => {
+        uploadController.abort(new DOMException("Upload aborted", "AbortError"));
+        throw uploadController.signal.reason;
+      });
+    vi.stubGlobal("fetch", uploadFetchMock);
+
+    await expect(streamGeminiWebRpc(
+      "test",
+      uploadController.signal,
+      () => undefined,
+      "0",
+      { name: "notes.txt", type: "text/plain", size: 5, data: new TextEncoder().encode("hello").buffer as ArrayBuffer },
+      { contextSource: "background" },
+    )).rejects.toMatchObject({ name: "AbortError" });
   });
 });
 

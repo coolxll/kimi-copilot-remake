@@ -101,6 +101,9 @@ describe("YouTube caption parsing", () => {
     expect(parseYoutubeTranscript([
       "<tt xmlns:tt=\"urn:tt\"><body><tt:p begin=\"00:00:00.750\">TTML 一句</tt:p></body></tt>",
     ].join(""))).toBe("[0.75] TTML 一句");
+    expect(parseYoutubeTranscript([
+      '<timedtext><body><p format="1" offset="999" t="1500">SRV3 一句</p></body></timedtext>',
+    ].join(""))).toBe("[1.5] SRV3 一句");
   });
 
   it("uses a vssId when a client omits languageCode", () => {

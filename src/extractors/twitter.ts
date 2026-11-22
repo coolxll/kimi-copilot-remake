@@ -63,7 +63,7 @@ const DETAIL_FEATURES = {
 };
 
 const DETAIL_FIELD_TOGGLES = { withArticleRichContentState: true, withArticlePlainText: false };
-const TWITTER_HOSTS = new Set(["x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]);
+const TWITTER_HOSTS = new Set(["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]);
 
 export type TwitterTarget =
   | { kind: "timeline"; origin: string }
@@ -331,10 +331,8 @@ export function parseTwitterTargetUrl(value: string): TwitterTarget | undefined 
     return { kind: "timeline", origin: url.origin };
   }
   if (parts[0] === "i" && parts[1] === "timeline" && parts.length === 2) return { kind: "timeline", origin: url.origin };
-  if (parts.length === 3 && /^\d+$/.test(parts[2]) && parts[1] === "status") {
-    return { kind: "status", origin: url.origin, tweetId: parts[2] };
-  }
-  if (parts.length === 3 && parts[0] === "i" && parts[1] === "status" && /^\d+$/.test(parts[2])) {
+  const isMediaSuffix = parts.length === 5 && (parts[3] === "photo" || parts[3] === "video") && /^\d+$/.test(parts[4]);
+  if ((parts.length === 3 || isMediaSuffix) && parts[1] === "status" && /^\d+$/.test(parts[2])) {
     return { kind: "status", origin: url.origin, tweetId: parts[2] };
   }
   return undefined;
@@ -467,11 +465,12 @@ function normalizeTwitterTweet(value: unknown, seen: Set<string>): TwitterTweet 
 }
 
 function normalizeQuotedTweet(value: Record<string, unknown> | undefined): TwitterTweet["quotedTweet"] {
-  if (!value) return undefined;
-  const legacy = asRecord(value.legacy) ?? {};
-  const id = stringValue(value.rest_id) || stringValue(legacy.id_str);
+  const unwrapped = unwrapTweet(value);
+  if (!unwrapped) return undefined;
+  const legacy = asRecord(unwrapped.legacy) ?? {};
+  const id = stringValue(unwrapped.rest_id) || stringValue(legacy.id_str);
   if (!id) return undefined;
-  const user = asRecord(asRecord(value.core)?.user_results)?.result;
+  const user = asRecord(asRecord(unwrapped.core)?.user_results)?.result;
   const userLegacy = asRecord(asRecord(user)?.legacy) ?? {};
   const userCore = asRecord(asRecord(user)?.core) ?? {};
   const author = stringValue(userLegacy.screen_name) || stringValue(userCore.screen_name) || "unknown";
@@ -480,7 +479,7 @@ function normalizeQuotedTweet(value: Record<string, unknown> | undefined): Twitt
     id,
     author,
     displayName: stringValue(userLegacy.name) || stringValue(userCore.name) || author,
-    text: stringValue(asRecord(asRecord(asRecord(value.note_tweet)?.note_tweet_results)?.result)?.text) || stringValue(legacy.full_text),
+    text: stringValue(asRecord(asRecord(asRecord(unwrapped.note_tweet)?.note_tweet_results)?.result)?.text) || stringValue(legacy.full_text),
     url: `https://x.com/${author}/status/${id}`,
     mediaUrls: media.urls,
     imageUrls: media.imageUrls,

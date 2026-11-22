@@ -194,4 +194,72 @@ describe("KimiClient token refresh", () => {
 
     expect(fetchMock).toHaveBeenCalledOnce();
   });
+
+  it("uses refreshed Authorization header and cancels 401 body on retry", async () => {
+    const authHeaders: string[] = [];
+    let cancelCalled = false;
+    let chatCalls = 0;
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/auth/token/refresh")) {
+        return new Response(JSON.stringify({ access_token: "fresh-access", refresh_token: "fresh-refresh" }), { status: 200 });
+      }
+      if (url.includes("/api/chat")) {
+        chatCalls += 1;
+        const headers = init?.headers as Record<string, string>;
+        authHeaders.push(headers.Authorization);
+        if (chatCalls === 1) {
+          const bodyStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("Unauthorized"));
+            },
+            cancel() {
+              cancelCalled = true;
+            },
+          });
+          return new Response(bodyStream, { status: 401 });
+        }
+        return new Response(JSON.stringify({ id: "chat_retried" }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onTokensRefreshed = vi.fn(async () => undefined);
+    const client = new KimiClient({
+      tokens: { accessToken: "stale-access", refreshToken: "old-refresh" },
+      onTokensRefreshed,
+    });
+    const chat = await client.createChat();
+
+    expect(chat).toEqual({ id: "chat_retried" });
+    expect(authHeaders).toEqual(["Bearer stale-access", "Bearer fresh-access"]);
+    expect(cancelCalled).toBe(true);
+    expect(onTokensRefreshed).toHaveBeenCalledWith({ accessToken: "fresh-access", refreshToken: "fresh-refresh" });
+  });
+
+  it("aborts immediately in waitForParseSse when signal is already aborted", async () => {
+    const controller = new AbortController();
+    const customReason = new Error("user-cancelled");
+    const parseProcessSpy = vi.fn();
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("GetFileParseProgress")) {
+        controller.abort(customReason);
+        return new Response("Not Found", { status: 404 });
+      }
+      if (url.includes("/api/file/parse_process")) {
+        parseProcessSpy();
+        return new Response("", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new KimiClient({ tokens: { accessToken: "access", refreshToken: "refresh" }, onTokensRefreshed: async () => undefined });
+    await expect(client.waitForParse("file_456", controller.signal)).rejects.toBe(customReason);
+    expect(parseProcessSpy).not.toHaveBeenCalled();
+  });
 });

@@ -30,6 +30,12 @@ describe("Bilibili URL and page selection", () => {
     });
   });
 
+  it("rejects spoofed domains and non-video /video/* paths", () => {
+    expect(parseBilibiliVideoUrl("https://notbilibili.com/video/BV1LpNd6YEta/")).toBeUndefined();
+    expect(parseBilibiliVideoUrl("https://www.bilibili.com/video/online.html")).toBeUndefined();
+    expect(parseBilibiliVideoUrl("https://www.bilibili.com/video/popular")).toBeUndefined();
+  });
+
   it("uses the explicit p page, then the page CID from the player state", () => {
     const pages = [
       { page: 1, cid: 101, part: "第一集" },
@@ -38,7 +44,9 @@ describe("Bilibili URL and page selection", () => {
     expect(selectBilibiliPage(pages, 2, 101, 101)?.cid).toBe(202);
     expect(selectBilibiliPage(pages, undefined, 202, 101)?.cid).toBe(202);
     expect(selectBilibiliPage(pages, undefined, undefined, 101)).toBeUndefined();
+    expect(selectBilibiliPage(pages, undefined, 999, 101)).toBeUndefined();
     expect(selectBilibiliPage([{ page: 1, cid: 101 }], undefined, undefined, 101)?.cid).toBe(101);
+    expect(selectBilibiliPage([{ page: 1, cid: 101 }], undefined, 999, 101)?.cid).toBe(101);
   });
 });
 

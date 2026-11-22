@@ -17,12 +17,17 @@ const browserMock = vi.hoisted(() => ({
   },
   runtime: {
     connect: vi.fn(),
+    sendMessage: undefined as ReturnType<typeof vi.fn> | undefined,
   },
 }));
 
 vi.mock("wxt/browser", () => ({ browser: browserMock }));
 
 import { readWebSessionCredential, WebSessionClient } from "../../src/integrations/web-session/client";
+import {
+  WEB_SESSION_LOGIN_CANCEL_MESSAGE,
+  WEB_SESSION_LOGIN_MESSAGE,
+} from "../../src/integrations/web-session/messages";
 import type { SettingsRepository } from "../../src/platform/chrome/storage";
 
 function makeStorage(overrides: Partial<SettingsRepository> = {}): SettingsRepository {
@@ -49,6 +54,7 @@ describe("WebSessionClient", () => {
   afterEach(() => {
     vi.clearAllMocks();
     vi.unstubAllGlobals();
+    browserMock.runtime.sendMessage = undefined;
   });
 
   it("reads Gemini credentials from the live page context before requesting /app", async () => {
@@ -425,5 +431,92 @@ describe("WebSessionClient", () => {
     await expect(new WebSessionClient(makeStorage()).openLogin("chatgpt-web", 120_000, controller.signal))
       .rejects.toMatchObject({ code: "cancelled" });
     expect(browserMock.tabs.create).not.toHaveBeenCalled();
+  });
+
+  it("restores focus to sourceTabId after a direct login succeeds", async () => {
+    browserMock.permissions.contains.mockResolvedValue(true);
+    browserMock.tabs.query.mockResolvedValue([]);
+    browserMock.tabs.create.mockResolvedValue({ id: 77, url: "https://chatgpt.com/", status: "complete" });
+    browserMock.tabs.get.mockResolvedValue({ id: 77, url: "https://chatgpt.com/", status: "complete" });
+    browserMock.tabs.remove.mockResolvedValue(undefined);
+    browserMock.tabs.update.mockResolvedValue({ id: 14, active: true });
+    browserMock.scripting.executeScript.mockResolvedValue([{
+      result: {
+        status: "ok",
+        credential: { providerId: "chatgpt-web", accessToken: "new-token", capturedAt: 1 },
+      },
+    }]);
+
+    await new WebSessionClient(makeStorage()).openLogin("chatgpt-web", 120_000, undefined, { sourceTabId: 14 });
+
+    expect(browserMock.tabs.remove).toHaveBeenCalledWith(77);
+    expect(browserMock.tabs.update).toHaveBeenCalledWith(14, { active: true });
+  });
+
+  it("requests permissions in the UI caller before delegating login to background", async () => {
+    const callOrder: string[] = [];
+    browserMock.permissions.contains.mockResolvedValue(false);
+    browserMock.permissions.request.mockImplementation(async (request: { permissions?: string[]; origins?: string[] }) => {
+      callOrder.push(request.permissions ? "cookies-permission" : "host-permission");
+      return true;
+    });
+    const sendMessage = vi.fn().mockImplementation(async () => {
+      callOrder.push("sendMessage");
+      return { ok: true };
+    });
+    browserMock.runtime.sendMessage = sendMessage;
+
+    await new WebSessionClient(makeStorage()).openLogin("chatgpt-web", 45_000, undefined, { sourceTabId: 33 });
+
+    expect(callOrder).toEqual(["cookies-permission", "host-permission", "sendMessage"]);
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: WEB_SESSION_LOGIN_MESSAGE,
+      providerId: "chatgpt-web",
+      timeoutMs: 45_000,
+      sourceTabId: 33,
+      requestId: expect.any(String),
+    }));
+    expect(browserMock.tabs.create).not.toHaveBeenCalled();
+  });
+
+  it("deserializes AppError responses from background web-session login", async () => {
+    browserMock.permissions.contains.mockResolvedValue(true);
+    browserMock.runtime.sendMessage = vi.fn().mockResolvedValue({
+      ok: false,
+      error: {
+        code: "auth-required",
+        message: "Gemini Web 登录页已关闭，请重新点击登录并保持页面打开",
+        retryable: true,
+      },
+    });
+
+    await expect(new WebSessionClient(makeStorage()).openLogin("gemini-web"))
+      .rejects.toMatchObject({
+        name: "AppError",
+        code: "auth-required",
+        message: "Gemini Web 登录页已关闭，请重新点击登录并保持页面打开",
+        retryable: true,
+      });
+  });
+
+  it("sends a cancel message to background when a delegated web-session login is aborted", async () => {
+    browserMock.permissions.contains.mockResolvedValue(true);
+    const sendMessage = vi.fn((message: { type: string; requestId?: string }) => {
+      if (message.type === WEB_SESSION_LOGIN_MESSAGE) return new Promise(() => undefined);
+      return Promise.resolve(undefined);
+    });
+    browserMock.runtime.sendMessage = sendMessage;
+
+    const controller = new AbortController();
+    const pending = new WebSessionClient(makeStorage()).openLogin("deepseek-web", 30_000, controller.signal, { sourceTabId: 40 });
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+    const requestId = sendMessage.mock.calls[0]?.[0]?.requestId;
+    controller.abort("new login");
+
+    await expect(pending).rejects.toMatchObject({ code: "cancelled" });
+    expect(sendMessage).toHaveBeenCalledWith({
+      type: WEB_SESSION_LOGIN_CANCEL_MESSAGE,
+      requestId,
+    });
   });
 });

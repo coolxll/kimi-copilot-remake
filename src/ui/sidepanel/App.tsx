@@ -87,15 +87,18 @@ export function SidePanelApp() {
     controllerRef.current = controller;
     try {
       const page = context ?? await getPageContext(sourceTabId);
+      if (controller.signal.aborted) return;
       const document = await runSummary(services, nextProvider, page, controller.signal, dispatch);
       if (!controller.signal.aborted) sourceDocumentRef.current = document;
     } catch (error) {
+      if (controller.signal.aborted) return;
       dispatch({ type: "error", error: toAppError(error) });
     }
   }, [services, tabId]);
 
   const handleProviderChange = (next: ProviderId) => {
     controllerRef.current?.abort("provider changed");
+    loginControllerRef.current?.abort("provider changed");
     repurposeControllerRef.current?.abort("provider changed");
     sourceDocumentRef.current = undefined;
     setProvider(next);
@@ -113,12 +116,14 @@ export function SidePanelApp() {
     try {
       setLoginNotice(undefined);
       if (isWebSessionProvider(provider)) {
-        await services.webSessions.openLogin(provider, 120_000, controller.signal);
+        await services.webSessions.openLogin(provider, 120_000, controller.signal, { sourceTabId: tabId });
+        if (controller.signal.aborted) return;
         setLoginNotice(`${PROVIDER_LABELS[provider]} 登录态已更新，正在重新总结。`);
         if (tabId) await start(provider, undefined, tabId);
         return;
       }
-      await services.auth.openLoginAndWait(120_000, controller.signal);
+      await services.auth.openLoginAndWait(120_000, controller.signal, { sourceTabId: tabId });
+      if (controller.signal.aborted) return;
       if (tabId) await start("kimi-web");
     } catch (error) {
       if (!controller.signal.aborted) dispatch({ type: "error", error: toAppError(error) });
@@ -146,7 +151,10 @@ export function SidePanelApp() {
         state.markdown,
         sourceDocumentRef.current,
         controller.signal,
-        (progress) => setRepurpose((current) => updateRepurposeProgress(current, progress)),
+        (progress) => {
+          if (controller.signal.aborted) return;
+          setRepurpose((current) => updateRepurposeProgress(current, progress));
+        },
       );
       if (!controller.signal.aborted) setRepurpose({ status: "success", ...result });
     } catch (error) {

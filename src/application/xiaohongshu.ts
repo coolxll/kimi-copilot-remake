@@ -95,8 +95,8 @@ export async function generateRepurpose(
   }
 
   const sanitized = sanitizeXiaohongshuMarkdown(output, imageUrls);
+  if (!sanitized.trim()) throw new AppError("api-contract", "小红书改写没有返回可用的 Markdown");
   const markdown = appendMissingImageLinks(sanitized, imageUrls);
-  if (!markdown.trim()) throw new AppError("api-contract", "小红书改写没有返回可用的 Markdown");
   const missingImageCount = imageUrls.filter((url) => !extractImageUrls(sanitized).includes(url)).length;
   if (missingImageCount > 0) warnings.push(`已补入 ${missingImageCount} 个原文图片链接，可在 md2card 导出前检查或删改`);
   if (!imageUrls.length) warnings.push("原总结或原文没有检测到可复用的 http(s) 图片链接，改写结果不会自动生成图片占位符");
@@ -108,7 +108,7 @@ export function buildRepurposePrompt(target: RepurposeTarget, imageUrls: readonl
     throw new AppError("api-contract", `${REPURPOSE_TARGETS[target].label}的提示词尚未接入`);
   }
   const imageList = imageUrls.length ? imageUrls.map((url) => `- ${url}`).join("\n") : "（没有检测到可复用图片链接）";
-  return XIAOHONGSHU_REPURPOSE_PROMPT.replace("{{IMAGE_URLS}}", imageList);
+  return XIAOHONGSHU_REPURPOSE_PROMPT.replace("{{IMAGE_URLS}}", () => imageList);
 }
 
 export function sanitizeXiaohongshuMarkdown(markdown: string, allowedImageUrls: readonly string[]): string {

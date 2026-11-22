@@ -22,8 +22,30 @@ describe("Twitter/X extractor", () => {
     expect(parseTwitterTargetUrl("https://x.com/home")).toEqual({ kind: "timeline", origin: "https://x.com" });
     expect(parseTwitterTargetUrl("https://x.com/i/timeline")).toEqual({ kind: "timeline", origin: "https://x.com" });
     expect(parseTwitterTargetUrl("https://twitter.com/alice/status/123")).toEqual({ kind: "status", origin: "https://twitter.com", tweetId: "123" });
+    expect(parseTwitterTargetUrl("https://mobile.x.com/alice/status/123")).toEqual({ kind: "status", origin: "https://mobile.x.com", tweetId: "123" });
+    expect(parseTwitterTargetUrl("https://x.com/alice/status/123/photo/1")).toEqual({ kind: "status", origin: "https://x.com", tweetId: "123" });
+    expect(parseTwitterTargetUrl("https://x.com/alice/status/123/video/2")).toEqual({ kind: "status", origin: "https://x.com", tweetId: "123" });
+    expect(parseTwitterTargetUrl("https://x.com/alice/status/123/photo/abc")).toBeUndefined();
     expect(parseTwitterTargetUrl("https://x.com.evil.example/home")).toBeUndefined();
     expect(parseTwitterTargetUrl("https://x.com/alice/profile")).toBeUndefined();
+  });
+
+  it("unwraps TweetWithVisibilityResults inside quoted_status_result", () => {
+    const outer = tweet("10", "quoting a visibility-wrapped tweet");
+    outer.quoted_status_result = {
+      result: {
+        __typename: "TweetWithVisibilityResults",
+        tweet: tweet("20", "quoted body", "carol"),
+      },
+    };
+    const result = parseTimelinePayload({
+      data: { home: { home_timeline_urt: { instructions: [{ entries: [{ content: { itemContent: { tweet_results: { result: outer } } } }] }] } } },
+    });
+    expect(result.tweets[0]?.quotedTweet).toMatchObject({
+      id: "20",
+      author: "carol",
+      text: "quoted body",
+    });
   });
 
   it("parses timeline pages, nested modules, and bottom cursors with de-duplication", () => {

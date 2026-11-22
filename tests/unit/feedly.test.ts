@@ -59,6 +59,8 @@ describe("Feedly article URL detection", () => {
 
   it("extracts the encoded entry ID for the Feedly API fallback", () => {
     expect(parseFeedlyEntryId("https://feedly.com/i/my/me?s=entry:G%2FGX%2Fk%3D_demo:part")).toBe("G/GX/k=_demo:part");
+    expect(parseFeedlyEntryId("https://feedly.com/i/my/me#entry:G%2Fdemo&tab=all")).toBe("G%2Fdemo");
+    expect(parseFeedlyEntryId("https://feedly.com/i/my/me?s=entry:G%2Fdemo%26extra&foo=bar")).toBe("G/demo");
   });
 
   it("routes Feedly entry pages to the dedicated extractor", async () => {

@@ -32,9 +32,27 @@ describe("API Root validation", () => {
     expect(browser.permissions.request).not.toHaveBeenCalled();
   });
 
-  it("revokes the old API origin when the compatible API configuration is cleared", () => {
+  it("rejects non-loopback http page URLs without requesting host permission", async () => {
+    await expect(ensurePageHostPermission("http://example.com/article")).rejects.toMatchObject({
+      code: "host-permission-denied",
+    });
+    expect(browser.permissions.request).not.toHaveBeenCalled();
+  });
+
+  it("allows loopback http page URLs when requesting host permission", async () => {
+    vi.mocked(browser.permissions.contains).mockImplementation(async () => false as never);
+    vi.mocked(browser.permissions.request).mockImplementation(async () => true as never);
+    await ensurePageHostPermission("http://localhost:3000/demo");
+    expect(browser.permissions.request).toHaveBeenCalledWith({ origins: ["http://localhost:3000/*"] });
+  });
+
+  it("revokes the old API origin only when cleared or changed to a different origin", () => {
     expect(shouldRevokeApiHostPermission("https://old.example/v1", undefined)).toBe(true);
     expect(shouldRevokeApiHostPermission("https://old.example/v1", "https://old.example/v1/")).toBe(false);
+    expect(shouldRevokeApiHostPermission("https://old.example/v1", "https://old.example/v2")).toBe(false);
+    expect(shouldRevokeApiHostPermission("https://old.example/v1", "https://new.example/v1")).toBe(true);
+    expect(shouldRevokeApiHostPermission("http://localhost:3000/v1", "http://localhost:8080/v1")).toBe(true);
+    expect(shouldRevokeApiHostPermission("not-a-url", "https://new.example/v1")).toBe(true);
     expect(shouldRevokeApiHostPermission(undefined, undefined)).toBe(false);
   });
 });

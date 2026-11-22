@@ -25,6 +25,7 @@ export function isWechatArticleUrl(rawUrl: string): boolean {
 }
 
 export interface WechatPageSnapshot {
+  ok: boolean;
   title: string;
   accountName: string;
   author: string;
@@ -92,7 +93,7 @@ export class WechatExtractor implements ContentExtractor {
       return this.fallback(context, signal, warnings);
     }
 
-    if (!snapshot || (!snapshot.cleanHtml && !snapshot.text.trim())) {
+    if (!snapshot?.ok || (!snapshot.cleanHtml && !snapshot.text.trim())) {
       warnings.push("未从微信公众号页面解析出文章正文，已退回普通网页正文提取");
       return this.fallback(context, signal, warnings);
     }
@@ -144,12 +145,13 @@ export class WechatExtractor implements ContentExtractor {
           const contentEl = document.querySelector("#js_content");
           if (!contentEl) {
             return {
+              ok: false,
               title,
               accountName,
               author,
               publishTime,
               cleanHtml: "",
-              text: document.body?.innerText ?? "",
+              text: "",
               imageUrls: [],
             };
           }
@@ -177,6 +179,7 @@ export class WechatExtractor implements ContentExtractor {
           });
 
           return {
+            ok: true,
             title,
             accountName,
             author,
@@ -191,6 +194,7 @@ export class WechatExtractor implements ContentExtractor {
     );
 
     return result[0]?.result ?? {
+      ok: false,
       title: "",
       accountName: "",
       author: "",

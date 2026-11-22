@@ -28,6 +28,7 @@ describe("Wechat extractor", () => {
 
   it("formats markdown with article metadata and clean body", () => {
     const snapshot: WechatPageSnapshot = {
+      ok: true,
       title: "深入理解大模型上下文工程",
       accountName: "架构师技术前线",
       author: "张工",
@@ -48,6 +49,7 @@ describe("Wechat extractor", () => {
 
   it("extracts WeChat article document with clean html upload file and images", async () => {
     const snapshot: WechatPageSnapshot = {
+      ok: true,
       title: "TypeScript 高级类型体操",
       accountName: "前端工匠",
       author: "李工",
@@ -72,5 +74,38 @@ describe("Wechat extractor", () => {
     expect(doc.sourceText).toContain("公众号：前端工匠");
     expect(doc.sourceText).toContain("## 泛型约束");
     expect(doc.uploadFile?.name).toBe("TypeScript 高级类型体操.html");
+  });
+
+  it("falls back to WebpageExtractor when #js_content is missing (ok: false)", async () => {
+    vi.mocked(browser.scripting.executeScript)
+      .mockResolvedValueOnce([{
+        result: {
+          ok: false,
+          title: "微信页面",
+          accountName: "",
+          author: "",
+          cleanHtml: "",
+          text: "",
+          imageUrls: [],
+        } satisfies WechatPageSnapshot,
+      }] as any)
+      .mockResolvedValueOnce([{
+        result: {
+          title: "普通网页正文",
+          html: "<main><p>回退正文内容</p></main>",
+          text: "回退正文内容",
+          imageUrls: [],
+        },
+      }] as any);
+
+    const extractor = new WechatExtractor();
+    const doc = await extractor.extract(
+      { tabId: 1, url: "https://mp.weixin.qq.com/s/missing_content" },
+      new AbortController().signal,
+    );
+
+    expect(doc.warnings).toContain("未从微信公众号页面解析出文章正文，已退回普通网页正文提取");
+    expect(doc.sourceText).toContain("回退正文内容");
+    expect(doc.uploadFile).toBeInstanceOf(File);
   });
 });

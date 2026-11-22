@@ -257,4 +257,82 @@ describe("KimiProvider", () => {
 
     await expect(run()).rejects.toThrowError("Kimi 文件解析失败（文档解析失败）");
   });
+
+  it("rethrows auth-required during upload instead of falling back to page text", async () => {
+    const storage = createMockStorage({ accessToken: "expired", refreshToken: "bad-refresh" });
+    const provider = new KimiProvider(storage);
+    const chatSpy = vi.fn();
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/apiv2-files/file/upload") || url.includes("/api/auth/token/refresh") || url.includes("/api/pre-sign-url")) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      if (url.includes("/api/chat")) {
+        chatSpy();
+        return new Response(JSON.stringify({ id: "chat_should_not_run" }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const run = async () => {
+      for await (const _event of provider.summarize({
+        document: {
+          kind: "webpage",
+          title: "测试文章",
+          sourceUrl: "https://example.com/post",
+          sourceText: "这里有足够的正文文本，但鉴权失败不应该降级继续",
+          uploadFile: new File(["正文"], "post.html", { type: "text/html" }),
+          warnings: [],
+        },
+        prompt: "总结",
+      }, new AbortController().signal)) {
+        // iterate
+      }
+    };
+
+    await expect(run()).rejects.toMatchObject({ code: "auth-required" });
+    expect(chatSpy).not.toHaveBeenCalled();
+  });
+
+  it("rethrows cancellation during upload instead of falling back to page text", async () => {
+    const storage = createMockStorage({ accessToken: "acc", refreshToken: "tok" });
+    const provider = new KimiProvider(storage);
+    const controller = new AbortController();
+    const chatSpy = vi.fn();
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/apiv2-files/file/upload")) {
+        controller.abort();
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (url.includes("/api/chat")) {
+        chatSpy();
+        return new Response(JSON.stringify({ id: "chat_should_not_run" }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const run = async () => {
+      for await (const _event of provider.summarize({
+        document: {
+          kind: "webpage",
+          title: "测试文章",
+          sourceUrl: "https://example.com/post",
+          sourceText: "这里有足够的正文文本，但取消后不应该降级继续",
+          uploadFile: new File(["正文"], "post.html", { type: "text/html" }),
+          warnings: [],
+        },
+        prompt: "总结",
+      }, controller.signal)) {
+        // iterate
+      }
+    };
+
+    await expect(run()).rejects.toMatchObject({ name: "AbortError" });
+    expect(chatSpy).not.toHaveBeenCalled();
+  });
 });

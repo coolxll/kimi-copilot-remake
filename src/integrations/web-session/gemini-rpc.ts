@@ -169,6 +169,7 @@ export async function streamGeminiWebRpc(
   try {
     response = await fetch(request.url, { ...request.init, signal });
   } catch (error) {
+    if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
     options.diagnostic?.emit("request-send", "error", "StreamGenerate 网络请求失败", sanitizeDiagnosticError(error), 1);
     throw new AppError("api-unavailable", "Gemini StreamGenerate 网络请求失败", { cause: error, retryable: true });
   }
@@ -219,6 +220,7 @@ async function uploadGeminiWebFile(
     if (!uploadUrl) throw new AppError("upload-failed", "Gemini 没有返回文件引用", { retryable: true });
     return { uploadUrl, name: file.name };
   } catch (error) {
+    if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
     if (error instanceof AppError && (error.code === "auth-required" || error.code === "rate-limit" || error.code === "cancelled" || error.code === "upload-failed")) {
       throw error;
     }
@@ -262,7 +264,23 @@ export async function fetchGeminiPageContext(
       count: Array.isArray(tabs) ? tabs.length : 0,
     });
     if (Array.isArray(tabs) && tabs.length > 0) {
-      const activeTab = tabs.find((tab) => tab.active) || tabs[0];
+      const getTabAuthUser = (url: string | undefined): string | undefined => {
+        if (!url) return undefined;
+        const prefix = extractGeminiAccountPrefix(url);
+        if (prefix) return prefix.match(/^\/u\/(\d+)$/)?.[1];
+        try {
+          const queryUser = new URL(url).searchParams.get("authuser");
+          if (queryUser && /^\d+$/.test(queryUser)) return queryUser;
+        } catch {
+          return undefined;
+        }
+        return "0";
+      };
+      const matchingTabs = tabs.filter((tab) => getTabAuthUser(tab.url) === requestedUser);
+      const activeTab = matchingTabs.find((tab) => tab.active)
+        || matchingTabs[0]
+        || tabs.find((tab) => tab.active)
+        || tabs[0];
       if (typeof activeTab?.id === "number") {
         diagnostic?.emit("context-page-extract", "start", "正在从 Gemini 页面读取请求参数", {
           tabIdAvailable: true,
@@ -275,6 +293,13 @@ export async function fetchGeminiPageContext(
         });
         const tabContext = result[0]?.result as GeminiWebContext | null;
         if (tabContext && tabContext.atValue && tabContext.blValue && tabContext.fSid) {
+          if (requestedUser !== "0" && tabContext.authUser !== requestedUser) {
+            throw new AppError(
+              "auth-required",
+              `Gemini 页面账号是 ${tabContext.authUser}，与请求的账号 ${requestedUser} 不一致`,
+              { retryable: true },
+            );
+          }
           diagnostic?.emit("context-page-extract", "success", "已从 Gemini 页面读取到请求参数", {
             authUser: tabContext.authUser,
             locale: tabContext.locale,
@@ -333,10 +358,12 @@ function extractGeminiPageContextInTab(requestedUser: string): GeminiWebContext 
     if (!atValue || !blValue || !fSid) return null;
 
     const locale = document.documentElement?.lang || "en-US";
+    const queryAuthUser = new URL(location.href).searchParams.get("authuser");
+    const validQueryAuthUser = queryAuthUser && /^\d+$/.test(queryAuthUser) ? queryAuthUser : undefined;
     const currentAccount = /\/u\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1]
-      || new URL(location.href).searchParams.get("authuser")
+      || validQueryAuthUser
       || /data-index="(\d+)"/.exec(outerHtml)?.[1]
-      || requestedUser
+      || (/^\d+$/.test(requestedUser) ? requestedUser : undefined)
       || "0";
     const accountPrefix = currentAccount !== "0" ? `/u/${currentAccount}` : "";
 
@@ -427,10 +454,12 @@ async function executeGeminiPageDiagnosticInTab(
     const atValue = extractToken("SNlM0e") || extractToken("thykhd");
     const blValue = extractToken("cfb2h");
     const fSid = extractToken("FdrFJe");
+    const queryAuthUser = new URL(location.href).searchParams.get("authuser");
+    const validQueryAuthUser = queryAuthUser && /^\d+$/.test(queryAuthUser) ? queryAuthUser : undefined;
     const currentAccount = /\/u\/(\d+)(?:\/|$)/.exec(location.pathname)?.[1]
-      || new URL(location.href).searchParams.get("authuser")
+      || validQueryAuthUser
       || /data-index=["'](\d+)["']/.exec(outerHtml)?.[1]
-      || requestedUser
+      || (/^\d+$/.test(requestedUser) ? requestedUser : undefined)
       || "0";
     const locale = document.documentElement?.lang || "en-US";
     const baseResult = emptyResult({
@@ -517,16 +546,22 @@ async function executeGeminiPageDiagnosticInTab(
             if (typeof code === "number") protocolCodes.push(code);
           }
           if (!Array.isArray(event) || typeof event[2] !== "string") continue;
-          const payloadValue = JSON.parse(event[2]) as unknown;
-          if (!Array.isArray(payloadValue) || !Array.isArray(payloadValue[4])) continue;
+          let payloadValue: unknown;
+          try {
+            payloadValue = JSON.parse(event[2]) as unknown;
+          } catch {
+            continue;
+          }
+          if (!Array.isArray(payloadValue)) continue;
+          const ids = Array.isArray(payloadValue[1]) ? payloadValue[1] : [];
+          if (typeof ids[0] === "string" && ids[0]) conversationId = ids[0];
+          if (!Array.isArray(payloadValue[4])) continue;
           const candidate = (payloadValue[4] as unknown[]).find((entry): entry is unknown[] => Array.isArray(entry) && typeof entry[1] !== "undefined");
           if (!candidate) continue;
           const textNode = candidate[1];
           const text = Array.isArray(textNode)
             ? textNode.filter((part): part is string => typeof part === "string").join("")
             : typeof textNode === "string" ? textNode : "";
-          const ids = Array.isArray(payloadValue[1]) ? payloadValue[1] : [];
-          conversationId = typeof ids[0] === "string" ? ids[0] : conversationId;
           if (!text) continue;
           parsedCandidates += 1;
           latestText = text;
@@ -755,9 +790,11 @@ async function readGeminiWebResponseWithUpdates(
     contentType: response.headers?.get?.("content-type") || "",
     redirected: response.redirected,
   }, attempt);
+  const MAX_LOGIN_SAMPLE_LENGTH = 16_384;
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let prefixSample = "";
   let latestText = "";
   let conversationId: string | undefined;
   let firstChunk = true;
@@ -803,9 +840,12 @@ async function readGeminiWebResponseWithUpdates(
       chunks += 1;
       bytes += value?.byteLength || 0;
       const chunk = decoder.decode(value, { stream: true });
+      if (prefixSample.length < MAX_LOGIN_SAMPLE_LENGTH) {
+        prefixSample += chunk.slice(0, MAX_LOGIN_SAMPLE_LENGTH - prefixSample.length);
+      }
       if (firstChunk) {
         firstChunk = false;
-        if (looksLikeGeminiLoginPage(chunk)) {
+        if (looksLikeGeminiLoginPage(prefixSample)) {
           throw new AppError("auth-required", "Gemini Web 当前未登录，请先登录 Gemini", { retryable: true });
         }
       }
@@ -818,7 +858,11 @@ async function readGeminiWebResponseWithUpdates(
         newlineIndex = buffer.indexOf("\n");
       }
     }
-    buffer += decoder.decode();
+    const tail = decoder.decode();
+    if (tail && prefixSample.length < MAX_LOGIN_SAMPLE_LENGTH) {
+      prefixSample += tail.slice(0, MAX_LOGIN_SAMPLE_LENGTH - prefixSample.length);
+    }
+    buffer += tail;
     if (buffer.trim()) processLine(buffer);
   } catch (error) {
     diagnostic?.emit("response-stream", "error", "读取 Gemini 响应流时发生异常", sanitizeDiagnosticError(error), attempt);
@@ -836,7 +880,7 @@ async function readGeminiWebResponseWithUpdates(
   }, attempt);
 
   if (!latestText.trim()) {
-    if (looksLikeGeminiLoginPage(buffer)) {
+    if (looksLikeGeminiLoginPage(prefixSample)) {
       throw new AppError("auth-required", "Gemini Web 当前未登录，请先登录 Gemini", { retryable: true });
     }
     const protocolSuffix = protocolCodes.length > 0 ? `（协议码 ${protocolCodes[0]}）` : "";
@@ -870,33 +914,48 @@ export function parseGeminiLine(line: string): GeminiParsedLine | null {
     const root = JSON.parse(cleanLine) as unknown;
     if (!Array.isArray(root)) return null;
 
+    let text = "";
+    let thoughts: string | null = null;
+    let conversationId: string | undefined;
+    let responseId: string | undefined;
+    let choiceId: string | undefined;
+
     for (const envelopeEntry of root) {
       if (!Array.isArray(envelopeEntry) || typeof envelopeEntry[2] !== "string") continue;
-      const payload = JSON.parse(envelopeEntry[2]) as unknown;
-      if (!Array.isArray(payload) || !Array.isArray(payload[4])) continue;
+      let payload: unknown;
+      try {
+        payload = JSON.parse(envelopeEntry[2]) as unknown;
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(payload)) continue;
+      const ids = Array.isArray(payload[1]) ? payload[1] : [];
+      if (typeof ids[0] === "string" && ids[0]) conversationId = ids[0];
+      if (typeof ids[1] === "string" && ids[1]) responseId = ids[1];
+      if (!Array.isArray(payload[4])) continue;
       const candidate = (payload[4] as unknown[]).find((entry): entry is unknown[] => Array.isArray(entry) && typeof entry[1] !== "undefined");
       if (!candidate) continue;
       const textNode = candidate[1];
-      const text = Array.isArray(textNode)
+      const entryText = Array.isArray(textNode)
         ? textNode.filter((part): part is string => typeof part === "string").join("")
         : typeof textNode === "string" ? textNode : "";
+      if (entryText) text = entryText;
       const thoughtNode = candidate[37];
-      const thoughts = Array.isArray(thoughtNode) && Array.isArray(thoughtNode[0]) && typeof thoughtNode[0][0] === "string"
+      const entryThoughts = Array.isArray(thoughtNode) && Array.isArray(thoughtNode[0]) && typeof thoughtNode[0][0] === "string"
         ? thoughtNode[0][0]
         : null;
-      const ids = Array.isArray(payload[1]) ? payload[1] : [];
-      const conversationId = typeof ids[0] === "string" ? ids[0] : undefined;
-      const responseId = typeof ids[1] === "string" ? ids[1] : undefined;
-      const choiceId = typeof candidate[0] === "string" ? candidate[0] : undefined;
-      if (text || thoughts || conversationId || responseId || choiceId) {
-        return {
-          text,
-          thoughts,
-          ...(conversationId ? { conversationId } : {}),
-          ...(responseId ? { responseId } : {}),
-          ...(choiceId ? { choiceId } : {}),
-        };
-      }
+      if (entryThoughts !== null) thoughts = entryThoughts;
+      if (typeof candidate[0] === "string" && candidate[0]) choiceId = candidate[0];
+    }
+
+    if (text || thoughts || conversationId || responseId || choiceId) {
+      return {
+        text,
+        thoughts,
+        ...(conversationId ? { conversationId } : {}),
+        ...(responseId ? { responseId } : {}),
+        ...(choiceId ? { choiceId } : {}),
+      };
     }
   } catch {
     // Gemini occasionally emits metadata lines that are not chat payloads.

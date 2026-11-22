@@ -66,4 +66,36 @@ describe("Xiaohongshu Markdown workflow", () => {
     expect(result.imageUrls).toEqual(["https://cdn.example.com/a.jpg"]);
     expect(result.format).toBe("md2card-long-image");
   });
+
+  it("throws api-contract when model output is empty or fully stripped even if imageUrls is non-empty", async () => {
+    const provider: SummaryProvider = {
+      id: "openai-compatible",
+      validateReady: async () => undefined,
+      summarize: async function* () {
+        yield { type: "delta", text: "![假图](https://made-up.example/b.jpg)" };
+        yield { type: "done" };
+      },
+    };
+    const document: ExtractedDocument = {
+      kind: "webpage",
+      title: "原文",
+      sourceUrl: "https://example.com/article",
+      sourceText: "![原图](https://cdn.example.com/a.jpg)\n正文",
+      warnings: [],
+    };
+    const services = {
+      getProvider: async () => provider,
+    } as unknown as AppServices;
+
+    await expect(
+      generateRepurpose(services, "openai-compatible", "# 总结\n\n正文", document, new AbortController().signal),
+    ).rejects.toMatchObject({ code: "api-contract" });
+  });
+
+  it("preserves dollar-sign sequences in image URLs when building the prompt", () => {
+    const url = "https://cdn.example.com/img?a=$&&b=$$&c=$'";
+    const prompt = buildRepurposePrompt("xiaohongshu", [url]);
+    expect(prompt).toContain(`- ${url}`);
+    expect(prompt).not.toContain("{{IMAGE_URLS}}");
+  });
 });

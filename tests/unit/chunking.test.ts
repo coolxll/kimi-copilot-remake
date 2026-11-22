@@ -17,4 +17,9 @@ describe("compatible provider chunking", () => {
   it("groups summaries without exceeding the requested target where possible", () => {
     expect(groupForReduction(["123", "456", "789"], 8)).toEqual([["123", "456"], ["789"]]);
   });
+
+  it("forces pairwise grouping when every summary exceeds half of chunkChars", () => {
+    expect(groupForReduction(["12345", "67890", "abcde"], 8)).toEqual([["12345", "67890"], ["abcde"]]);
+    expect(groupForReduction(["12345", "67890"], 8)).toEqual([["12345", "67890"]]);
+  });
 });

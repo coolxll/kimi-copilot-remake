@@ -27,7 +27,7 @@ export function parseBilibiliVideoUrl(rawUrl: string): BilibiliVideoRef | undefi
   } catch {
     return undefined;
   }
-  if (!/bilibili\.com$/i.test(url.hostname) && !/\.bilibili\.com$/i.test(url.hostname)) return undefined;
+  if (!/(^|\.)bilibili\.com$/i.test(url.hostname)) return undefined;
 
   const pathId = /^\/video\/([^/?#]+)/i.exec(url.pathname)?.[1];
   const bvidParam = url.searchParams.get("bvid") ?? undefined;
@@ -36,7 +36,8 @@ export function parseBilibiliVideoUrl(rawUrl: string): BilibiliVideoRef | undefi
   if (!id) return undefined;
 
   const bvid = /^BV[0-9A-Za-z]+$/i.test(id) ? id : undefined;
-  const aid = /^av?\d+$/i.test(id) ? id.replace(/^av/i, "") : (bvid ? undefined : id);
+  const aidMatch = /^(?:av)?(\d+)$/i.exec(id);
+  const aid = bvid ? undefined : aidMatch?.[1];
   if (!bvid && !aid) return undefined;
 
   const parsedPage = Number(url.searchParams.get("p"));
@@ -56,7 +57,10 @@ export function selectBilibiliPage(
     return requested;
   }
   if (currentCid !== undefined && currentCid !== null) {
-    return pages.find((page) => String(page.cid) === String(currentCid));
+    const matched = pages.find((page) => String(page.cid) === String(currentCid));
+    if (matched) return matched;
+    if (pages.length === 1) return pages[0];
+    return undefined;
   }
   if (pages.length === 1) return pages[0];
   if (pages.length > 1) return undefined;
